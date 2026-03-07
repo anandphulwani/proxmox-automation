@@ -400,9 +400,17 @@
     group: root
     mode: '0644'
     content: |
-      define wan_ip = {{ vmbr0_mainbrg_ip }}
       define wan_iface = "vmbr0_mainbrg"
       define lan_iface = "vmbr1_LANnInt"
+
+      define wan_ip      = {{ vmbr0_mainbrg_ip }}
+      define lan_gateway = {{ default_gateway }}
+      {% if subnet_prefix == '8' %}
+        {% set dmz_ip = "%d.255.255.254" % (ip_blocks[0] | int) %}
+      {% elif subnet_prefix == '16' %}
+        {% set dmz_ip = "%d.%d.255.254" % (ip_blocks[0] | int, ip_blocks[1] | int) %}
+      {% endif %}
+      define dmz_ip      = {{ dmz_ip }}
 
       flush ruleset
 
@@ -447,6 +455,8 @@
               tcp dport @proxmox_reserved_tcp_ports accept
               udp dport @proxmox_reserved_udp_dport accept
               udp sport @proxmox_reserved_udp_sport accept
+
+              # --- Per-PC TCP forwards (WAN + hairpin) ---
           {% set ip_base, subnet_prefix = vmbr1_iprange.split('/') %}
           {% set ip_blocks = ip_base.split('.') %}
           {% set first_block = ip_blocks[0]|int %}
@@ -474,29 +484,27 @@
                 59000: 5900,
               } %}
 
+      # Machine No:{{ id }} IP:{{ ip }}
               {% for offset, target_port in rules.items() %}
-      iifname ${{ iface }} ip daddr $wan_ip tcp dport {{ offset + id }} dnat to {{ ip }}:{{ target_port }}
+      ip daddr $wan_ip tcp dport {{ offset + id }} dnat to {{ ip }}:{{ target_port }}
               {% endfor %}
+      # ip daddr $wan_ip udp dport {{ 11000 + id }} dnat to {{ ip }}:1194
             {% endfor %}
           {% endfor %}
-          {% if subnet_prefix == '8' %}
-            {% set dmz_ip = "%d.255.255.254" % (ip_blocks[0] | int) %}
-          {% elif subnet_prefix == '16' %}
-            {% set dmz_ip = "%d.%d.255.254" % (ip_blocks[0] | int, ip_blocks[1] | int) %}
-          {% endif %}
 
               # --- DMZ Catch-All Rules (except Proxmox ports) ---
-              iifname $wan_iface ip daddr $wan_ip tcp dport != @proxmox_reserved_tcp_ports dnat to {{ dmz_ip }}
-              iifname $lan_iface ip daddr $wan_ip tcp dport != @proxmox_reserved_tcp_ports dnat to {{ dmz_ip }}
-
-              iifname $wan_iface ip daddr $wan_ip udp dport != @proxmox_reserved_udp_dport dnat to {{ dmz_ip }}
-              iifname $lan_iface ip daddr $wan_ip udp dport != @proxmox_reserved_udp_dport dnat to {{ dmz_ip }}
+              ip daddr $wan_ip tcp dport != @proxmox_reserved_tcp_ports dnat to $dmz_ip
+              ip daddr $wan_ip udp dport != @proxmox_reserved_udp_dport dnat to $dmz_ip
           }
 
           chain postrouting {
               type nat hook postrouting priority 100;
+
+              # Internet egress NAT
               oifname $wan_iface masquerade
-              ip saddr {{ vmbr1_iprange }} ip daddr {{ vmbr1_iprange }} oif $lan_iface snat to {{ default_gateway }}
+
+              # Hairpin SNAT (LAN + anything internal hitting WAN IP and getting DNATed back inside)
+              ip daddr {{ vmbr1_iprange }} oifname $lan_iface snat to $lan_gateway
           }
       }
 
@@ -505,17 +513,17 @@
               type filter hook forward priority 0;
               policy drop;
 
-              # LAN → Internet
-              iifname $lan_iface oifname $wan_iface accept
+              # Replies first
+              ct state established,related accept
 
-              # Internet → LAN (reply)
-              iifname $wan_iface oifname $lan_iface ct state related,established accept
+              # LAN / DMZ / Docker -> Internet
+              oifname $wan_iface accept
 
-              # WAN → LAN (DNAT new)
-              iifname $wan_iface oifname $lan_iface ct state new,related,established accept
+              # Hairpin (LAN -> LAN)
+              iifname $lan_iface oifname $lan_iface accept
 
-              # Hairpin NAT: LAN → LAN via WAN IP (new+return)
-              iifname $lan_iface oifname $lan_iface ct state new,related,established accept
+              # DNAT inbound (WAN -> LAN)
+              iifname $wan_iface oifname $lan_iface accept
           }
       }
 

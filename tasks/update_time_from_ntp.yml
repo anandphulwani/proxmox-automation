@@ -3,7 +3,7 @@
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`Update time from NTP`"
     required_packages:
-      - ntpdate
+      - ntpsec-ntpdate
     package_check_results: null
     missing_packages: []
     result_update_time_from_ntp: null

@@ -403,13 +403,16 @@
       define wan_iface = "vmbr0_mainbrg"
       define lan_iface = "vmbr1_LANnInt"
 
-      define wan_ip      = {{ vmbr0_mainbrg_ip }}
-      define lan_gateway = {{ default_gateway }}
+      {% set ip_base, subnet_prefix = vmbr1_iprange.split('/') %}
+      {% set ip_blocks = ip_base.split('.') %}
       {% if subnet_prefix == '8' %}
         {% set dmz_ip = "%d.255.255.254" % (ip_blocks[0] | int) %}
       {% elif subnet_prefix == '16' %}
         {% set dmz_ip = "%d.%d.255.254" % (ip_blocks[0] | int, ip_blocks[1] | int) %}
       {% endif %}
+      
+      define wan_ip      = {{ vmbr0_mainbrg_ip }}
+      define lan_gateway = {{ default_gateway }}
       define dmz_ip      = {{ dmz_ip }}
 
       flush ruleset
@@ -432,6 +435,7 @@
 
           set proxmox_reserved_udp_dport {
               type inet_service;
+              flags interval;
               elements = {
                   53,                             # DNS queries (standard)
                   67,                             # DHCP server (bootps)
@@ -441,6 +445,7 @@
 
           set proxmox_reserved_udp_sport {
               type inet_service;
+              flags interval;
               elements = {
                   53,                             # DNS queries (standard)
                   67,                             # DHCP replies from server
@@ -457,40 +462,37 @@
               udp sport @proxmox_reserved_udp_sport accept
 
               # --- Per-PC TCP forwards (WAN + hairpin) ---
-          {% set ip_base, subnet_prefix = vmbr1_iprange.split('/') %}
-          {% set ip_blocks = ip_base.split('.') %}
           {% set first_block = ip_blocks[0]|int %}
           {% set second_block = ip_blocks[1]|int if subnet_prefix != '8' else None %}
-          {% for iface in ['wan_iface', 'lan_iface'] %}
-            {% for id in range(100, 1000) %}
-              {% set id_str = "%03d"|format(id) %}
-              {% if subnet_prefix == '8' %}
-                {% set part1 = id_str[0]|int %}
-                {% set part2 = id_str[1:3]|int %}
-                {% set ip = "%d.%d.%d.%d" % (first_block, part1, part2, 1) %}
-              {% else %}
-                {% set part1 = id_str[0:2]|int %}
-                {% set part2 = id_str[2]|int %}
-                {% set ip = "%d.%d.%d.%d" % (first_block, second_block, part1, (id_str[2] + "1") | int) %}
-              {% endif %}
-              {% set rules = {
-                8000: 80,
-                21000: 21,
-                22000: 22,
-                33000: 3389,
-                36000: 3306,
-                48000: 4899,
-                54000: 5432,
-                59000: 5900,
-              } %}
+          {% for id in range(100, 1000) %}
+            {% set id_str = "%03d"|format(id) %}
+            {% if subnet_prefix == '8' %}
+              {% set part1 = id_str[0]|int %}
+              {% set part2 = id_str[1:3]|int %}
+              {% set ip = "%d.%d.%d.%d" % (first_block, part1, part2, 1) %}
+            {% else %}
+              {% set part1 = id_str[0:2]|int %}
+              {% set part2 = id_str[2]|int %}
+              {% set ip = "%d.%d.%d.%d" % (first_block, second_block, part1, (id_str[2] + "1") | int) %}
+            {% endif %}
+            {% set rules = {
+              8000: 80,
+              21000: 21,
+              22000: 22,
+              33000: 3389,
+              36000: 3306,
+              48000: 4899,
+              54000: 5432,
+              59000: 5900,
+            } %}
 
-      # Machine No:{{ id }} IP:{{ ip }}
-              {% for offset, target_port in rules.items() %}
+              # Machine No:{{ id }} IP:{{ ip }}
+            {% for offset, target_port in rules.items() %}
       ip daddr $wan_ip tcp dport {{ offset + id }} dnat to {{ ip }}:{{ target_port }}
-              {% endfor %}
-      # ip daddr $wan_ip udp dport {{ 11000 + id }} dnat to {{ ip }}:1194
             {% endfor %}
+      # ip daddr $wan_ip udp dport {{ 11000 + id }} dnat to {{ ip }}:1194
           {% endfor %}
+
 
               # --- DMZ Catch-All Rules (except Proxmox ports) ---
               ip daddr $wan_ip tcp dport != @proxmox_reserved_tcp_ports dnat to $dmz_ip

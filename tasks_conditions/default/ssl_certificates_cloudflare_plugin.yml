@@ -1,0 +1,6 @@
+- name: "{{ file_sno_type_prefix }} 027: {{ section_name }}, Check Cloudflare ACME DNS plugin already exists"
+  shell: pvenode acme plugin list | grep -qe "^│\s*cloudflare\s*│$"
+  register: is_cloudflare_plugin_already_exists
+  ignore_errors: yes
+  changed_when: false
+  failed_when: false

@@ -1,0 +1,6 @@
+- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Check Cloudflare ACME DNS plugin added"
+  shell: pvenode acme plugin list | grep -qE "^│\s*cloudflare\s*│"
+  register: is_cloudflare_plugin_exists
+  ignore_errors: yes
+  changed_when: false
+  failed_when: false

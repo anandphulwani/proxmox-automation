@@ -2,16 +2,24 @@
   set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`Update time from NTP`"
-    required_packages:
-      - ntpsec-ntpdate
+    required_packages_default: []
+    required_packages_version: []
+    required_packages: []
     package_check_results: null
     missing_packages: []
     result_update_time_from_ntp: null
   changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Filter out already installed packages"
+- name: "{{ file_sno_type_prefix }} {{ section_name }}, Select required packages for Proxmox VE {{ proxmox_version }}"
+  include_tasks: "{{ lookup('first_found', version_files) }}"
+  vars:
+    version_files:
+      files: [update_time_from_ntp.yml]
+      paths: "{{ proxmox_tasks_paths }}"
+
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Merge default and version specific packages and filter out already installed packages"
   set_fact:
-    required_packages: "{{ required_packages | difference(already_installed_packages) }}"
+    required_packages: "{{ (required_packages_default + required_packages_version) | unique | difference(already_installed_packages) }}"
 
 - name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Check if required packages are installed"
   command: "dpkg-query -W -f='${Package} ${Status}\n' {{ required_packages | join(' ') }}"

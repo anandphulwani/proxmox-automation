@@ -1,0 +1,5 @@
+- name: "Declare version specific required packages"
+  set_fact:
+    required_packages_version:
+      - ntpsec-ntpdate
+  changed_when: false

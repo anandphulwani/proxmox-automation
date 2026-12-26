@@ -20,11 +20,16 @@
   failed_when: post_install_markers is failed or post_install_markers.skipped_paths | default({}) | length > 0
   when: post_install_state.stat.exists
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Run once unless explicitly forced"
-  ansible.builtin.set_fact:
-    is_condition_post_install_script: "{{ post_install_markers.matched | default(0) | int == 0 }}"
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Check for a failed or interrupted attempt"
+  ansible.builtin.stat:
+    path: "{{ post_install_state_dir }}/task_post_install_script.pending"
+  register: post_install_pending
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check the host before downloading the script"
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Retry pending runs even if an older success exists"
+  ansible.builtin.set_fact:
+    is_condition_post_install_script: "{{ post_install_pending.stat.exists or post_install_markers.matched | default(0) | int == 0 }}"
+
+- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Check the host before downloading the script"
   when: is_condition_post_install_script | bool
   block:
     # Keep these bounds in sync with main() in the pinned community script.
@@ -40,16 +45,84 @@
           Review the upstream script before extending these ranges.
         quiet: true
 
-    - name: "Check for an existing Proxmox cluster before answering the HA menu"
-      ansible.builtin.shell: |
-        if [ -e /etc/pve/corosync.conf ] || systemctl is-active --quiet corosync; then
-          echo yes
-        else
-          echo no
-        fi
-      register: post_install_corosync
+    - name: "Define checks for active repositories and HA services"
+      ansible.builtin.set_fact:
+        # indextargets reads both .list and deb822 files and omits disabled entries.
+        post_install_check_repositories: |
+          import os
+          import subprocess
+          import sys
+          from urllib.parse import urlsplit
+
+          release = os.environ['DEBIAN_RELEASE']
+          arch = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
+          targets = subprocess.check_output([
+              'apt-get', 'indextargets', '--no-release-info', '--format', '$(COMPONENT) $(URI)',
+              'Identifier: Packages', 'Architecture: ' + arch
+          ], text=True)
+          required = {
+              f'/debian/dists/{release}/main/': 'Debian base',
+              f'/debian/dists/{release}-updates/main/': 'Debian updates',
+              f'/debian-security/dists/{release}-security/main/': 'Debian security',
+              f'/debian/pve/dists/{release}/pve-no-subscription/': 'pve-no-subscription',
+          }
+          for line in targets.splitlines():
+              component, _, uri = line.partition(' ')
+              url = urlsplit(uri)
+              path = url.path
+              if url.hostname == 'enterprise.proxmox.com' or component == 'pve-enterprise':
+                  sys.exit('An enterprise repository is still enabled')
+              if component in ('pvetest', 'pve-test'):
+                  sys.exit('The Proxmox test repository must be disabled')
+              if '/debian/ceph-' in path:
+                  # VE 8 installs disabled examples. VE 9 may keep an existing community repo.
+                  if release != 'trixie' or component != 'no-subscription' or f'/dists/{release}/' not in path:
+                      sys.exit('Unexpected active Ceph repository for ' + release)
+              if component == 'pve-no-subscription' and f'/dists/{release}/' not in path:
+                  sys.exit('Wrong suite for pve-no-subscription, expected ' + release)
+              required.pop(path.partition('/binary-')[0] + '/', None)
+          if required:
+              sys.exit('Missing active repositories for ' + release + ': ' + ', '.join(required.values()))
+
+        post_install_check_ha: |
+          import json
+          import os
+          import subprocess
+          import sys
+
+          services = {}
+          for name in ('corosync', 'pve-ha-lrm', 'pve-ha-crm'):
+              output = subprocess.check_output([
+                  'systemctl', 'show', name, '--property=LoadState,ActiveState,UnitFileState'
+              ], text=True)
+              state = dict(line.split('=', 1) for line in output.splitlines())
+              if state['LoadState'] not in ('loaded', 'masked') or state['ActiveState'] not in ('active', 'inactive'):
+                  sys.exit(f'Cannot verify {name}: {state}')
+              services[name] = [state['ActiveState'], state['UnitFileState']]
+
+          clustered = os.path.lexists('/etc/pve/corosync.conf') or services['corosync'][0] == 'active'
+          if len(sys.argv) > 1:
+              before = json.loads(sys.argv[1])
+              if clustered != before['clustered']:
+                  sys.exit('Cluster membership changed during post-install')
+              for name, state in services.items():
+                  if clustered or name == 'corosync':
+                      if state != before['services'][name]:
+                          sys.exit(f'Post-install changed {name} from {before["services"][name]} to {state}')
+                  elif state[0] != 'inactive' or state[1] not in ('disabled', 'masked'):
+                      sys.exit(f'Expected {name} inactive and disabled on a standalone node, found {state}')
+          print(json.dumps(dict(clustered=clustered, services=services)))
+
+    - name: "Record cluster membership and HA service states before post-install"
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -c, "{{ post_install_check_ha }}"]
+      register: post_install_ha_before
       changed_when: false
       check_mode: false
+
+    - name: "Preserve HA on cluster members"
+      ansible.builtin.set_fact:
+        post_install_clustered: "{{ (post_install_ha_before.stdout | from_json).clustered }}"
 
     # Require one exact confirmation per step. VE 9 can keep existing repositories.
     - name: "Select required post-install output lines for Proxmox VE {{ proxmox_version }}"
@@ -83,7 +156,7 @@
           Subscription nag: ["✓ Disabled subscription nag (Delete browser cache)"]
           High availability:
             - "✗ Selected no to Enabling high availability"
-            - "{{ '✗ Selected no to Disabling high availability' if post_install_corosync.stdout == 'yes' else '✓ Disabled high availability' }}"
+            - "{{ '✗ Selected no to Disabling high availability' if post_install_clustered | bool else '✓ Disabled high availability' }}"
           Update: ["✗ Selected no to Updating Proxmox VE"]
           Reboot: ["✗ Selected no to Rebooting Proxmox VE (Reboot recommended)"]
           Completion: ["✓ Completed Post Install Routines"]

@@ -6,6 +6,17 @@
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Apply the reviewed community script"
   when: not ansible_check_mode
   block:
+    - name: "Ensure the run directory exists"
+      ansible.builtin.file:
+        path: "{{ post_install_state_dir }}"
+        state: directory
+
+    - name: "Keep retries pending until every verification succeeds"
+      ansible.builtin.copy:
+        dest: "{{ post_install_state_dir }}/task_post_install_script.pending"
+        content: "Proxmox VE {{ proxmox_version }}\n"
+        mode: '0600'
+
     - name: "Create a private working directory"
       ansible.builtin.tempfile:
         state: directory
@@ -13,14 +24,73 @@
       register: post_install_work
       changed_when: false
 
-    # Review the version bounds and dialog choices together with each new revision.
-    - name: "Download and verify the pinned post-pve-install.sh"
-      ansible.builtin.get_url:
-        url: https://raw.githubusercontent.com/community-scripts/ProxmoxVE/de45b545f7095e2baa0cbefc37c04c5d170cf59e/tools/pve/post-pve-install.sh
-        checksum: sha256:c47f77a88e5a533d3cc3e1b808977ae5ac9d9145c710ae960395be082a0cded0
-        dest: "{{ post_install_work.path }}/post-pve-install.sh"
+    # Review the version bounds, dialogs and hook together with each new revision.
+    - name: "Download post-pve-install.sh over IPv4 and verify the pinned SHA-256"
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        if command -v curl >/dev/null; then
+          curl -q --ipv4 --fail --silent --show-error --proto '=https' --location \
+            --connect-timeout 15 --max-time 60 --output post-pve-install.sh "$SCRIPT_URL"
+        elif command -v wget >/dev/null; then
+          timeout 60s wget --no-config -4 --https-only --timeout=15 --tries=2 \
+            -O post-pve-install.sh "$SCRIPT_URL"
+        else
+          echo "Install curl or wget to download the Proxmox post-install script." >&2
+          exit 1
+        fi
+        printf '%s  post-pve-install.sh\n' "$SCRIPT_SHA256" | sha256sum --check -
+      args:
+        chdir: "{{ post_install_work.path }}"
+      environment:
+        SCRIPT_URL: https://raw.githubusercontent.com/community-scripts/ProxmoxVE/de45b545f7095e2baa0cbefc37c04c5d170cf59e/tools/pve/post-pve-install.sh
+        SCRIPT_SHA256: c47f77a88e5a533d3cc3e1b808977ae5ac9d9145c710ae960395be082a0cded0
+      changed_when: false
+
+    - name: "Prepare the multiline subscription check for the package hook"
+      ansible.builtin.copy:
+        dest: "{{ post_install_work.path }}/web-hook"
         mode: '0600'
-        timeout: 30
+        content: |
+          #!/bin/sh
+          # Match only the comparison immediately preceding the subscription warning.
+          /usr/bin/python3 - "$@" <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import shutil
+          import sys
+          import tempfile
+
+          web = Path('/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js').resolve(strict=True)
+          source = web.read_bytes().decode('utf-8')
+          warning = re.compile(
+              r"""\.data\.status\s*(?:\.toLowerCase\(\s*\)\s*)?"""
+              r"""(?P<test>!==\s*['"]active['"]|===?\s*['"]NoMoreNagging['"])"""
+              r"""\s*\)\s*\{\s*Ext\.Msg\.show\(\s*\{\s*title\s*:\s*"""
+              r"""(?:gettext\(\s*)?['"]No valid subscription['"]"""
+          )
+          matches = list(warning.finditer(source))
+          if len(matches) != 1:
+              sys.exit(f'Expected one subscription warning in {web}, found {len(matches)}. Check the UI layout.')
+          match = matches[0]
+          if match['test'].startswith('!'):
+              if '--verify' in sys.argv:
+                  sys.exit('The subscription warning is still active in ' + str(web))
+              start, end = match.span('test')
+              staged = tempfile.NamedTemporaryFile(dir=web.parent, delete=False, mode='w', encoding='utf-8')
+              try:
+                  with staged:
+                      staged.write(source[:start] + "=== 'NoMoreNagging'" + source[end:])
+                  shutil.copymode(web, staged.name)
+                  os.replace(staged.name, web)
+              finally:
+                  Path(staged.name).unlink(missing_ok=True)
+          PY
+          result=$?
+          # Fail verification here. Future package updates can report an unknown
+          # UI layout without blocking dpkg or skipping the upstream mobile hook.
+          if [ "$1" = --verify ]; then exit "$result"; fi
       changed_when: false
 
     - name: "Run the unmodified script with noninteractive menu choices"
@@ -93,37 +163,55 @@
             printf '%s' "$answer" >&2
           }
 
-          # Upstream suppresses reinstall failures. Check APT's effective sources
-          # first, refresh the new indexes once and propagate any package error.
+          # Check before refreshing indexes, and again after the script finishes.
+          verify_repositories() {
+            /usr/bin/python3 - <<'PY'
+          {{ post_install_check_repositories }}
+          PY
+          }
+
+          # The verified script creates the dpkg hook immediately before the first
+          # reinstall. Replace only its web section before dpkg gets to run it.
+          hook=/usr/local/bin/pve-remove-nag.sh
           apt() {
             case "$*" in
               '--reinstall install proxmox-widget-toolkit'|'--reinstall install pve-yew-mobile-gui') ;;
               *) fail "Unexpected post-install apt operation: $*" ;;
             esac
             if [[ "$3" == proxmox-widget-toolkit ]]; then
-              local targets
-              targets=$(apt-get indextargets --no-release-info --format '$(URI)') || fail "Cannot read APT sources"
-              grep -Fq "/debian/pve/dists/$DEBIAN_RELEASE/pve-no-subscription/binary-" <<<"$targets" ||
-                fail "Missing active pve-no-subscription repository for $DEBIAN_RELEASE"
-              if grep -Fq '://enterprise.proxmox.com/' <<<"$targets"; then
-                fail "An enterprise repository is still enabled"
-              fi
-              apt-get -q update >&4 2>&1 || fail "Failed to refresh APT indexes"
+              grep -q '^MOBILE_TPL=' "$hook" || fail "Unrecognized subscription hook"
+              sed -n '/^MOBILE_TPL=/,$p' "$hook" >> web-hook || fail "Cannot preserve the mobile hook"
+              install -m 0755 web-hook "$hook" || fail "Cannot install the subscription hook"
+              verify_repositories >&4 2>&1 || fail "Invalid post-install repositories"
+              apt-get -q -o APT::Update::Error-Mode=any update >&4 2>&1 || fail "Failed to refresh APT indexes"
             fi
             apt-get -y --no-remove "$@" >&4 2>&1 || fail "Failed to reinstall $3"
           }
 
           source ./post-pve-install.sh <<< y
           [[ -f reboot-declined ]] || fail "Post-install did not reach the final reboot choice"
-          [[ -x /usr/local/bin/pve-remove-nag.sh && -s /etc/apt/apt.conf.d/no-nag-script ]] ||
-            fail "Post-install did not install the subscription notification hook"
+          verify_repositories
+          cmp -s web-hook "$hook" && grep -Fq "$hook" /etc/apt/apt.conf.d/no-nag-script ||
+            fail "Post-install did not install the expected subscription hook"
+          "$hook" --verify
+          mobile=/usr/share/pve-yew-mobile-gui/index.html.tpl
+          if [[ -s "$mobile" ]] && ! grep -Fq "node.level = 'NoMoreNagging'" "$mobile"; then
+            fail "The mobile subscription hook did not update $mobile"
+          fi
           printf 'Proxmox VE %s\n' "$INSTALLED_VERSION" > completed
       environment:
-        CLUSTERED: "{{ post_install_corosync.stdout }}"
+        CLUSTERED: "{{ post_install_clustered | ternary('yes', 'no') }}"
         DEBIAN_RELEASE: "{{ ansible_facts.distribution_release }}"
         DEBIAN_FRONTEND: noninteractive
         INSTALLED_VERSION: "{{ proxmox_version }}"
       register: post_install_result
+      # Only report the cleaned, credential-redacted log in rescue.
+      no_log: true
+
+    - name: "Verify both HA services and preserve Corosync and cluster state"
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -c, "{{ post_install_check_ha }}", "{{ post_install_ha_before.stdout | from_json | to_json }}"]
+      changed_when: false
 
     - name: "Extract post-install confirmations without terminal formatting"
       ansible.builtin.set_fact:
@@ -140,17 +228,10 @@
         fail_msg: |-
           Missing post-install confirmation for {{ item.key }} on Proxmox VE {{ proxmox_version }}.
           Expected one of {{ item.value | join(' or ') }}.
-          Observed confirmations:
-          {{ post_install_status_lines | join('\n') }}
         quiet: true
       loop: "{{ post_install_required_lines | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
-
-    - name: "Ensure the run directory exists"
-      ansible.builtin.file:
-        path: "{{ post_install_state_dir }}"
-        state: directory
 
     - name: "Record successful completion"
       ansible.builtin.copy:
@@ -158,6 +239,36 @@
         src: "{{ post_install_work.path }}/completed"
         dest: "{{ post_install_state_dir }}/task_post_install_script_{{ now(fmt='%Y%m%d-%H%M%S') }}.run.tmp"
         mode: '0600'
+      register: post_install_success
+
+    - name: "Retire only older completion markers after the new marker is safe"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{ post_install_markers.files | default([]) | map(attribute='path')
+           | reject('equalto', post_install_success.dest) | list }}
+
+    - name: "Clear the pending attempt"
+      ansible.builtin.file:
+        path: "{{ post_install_state_dir }}/task_post_install_script.pending"
+        state: absent
+
+  rescue:
+    - name: "Report the failure with the complete cleaned post-install output"
+      ansible.builtin.fail:
+        msg: |-
+          {{ ansible_failed_task.name }} failed{% if ansible_failed_result.rc is defined %} (exit {{ ansible_failed_result.rc }}){% endif %}. {{ ansible_failed_result.msg | default('') }}
+          {% for item in ansible_failed_result.results | default([]) if item.failed | default(false) %}
+          {{ item.msg | default('') }}
+          {% endfor %}
+          {{ failure_output | regex_replace('\x1b\[[0-9;?]*[A-Za-z]', '') | regex_replace('[\x00-\x08\x0b-\x1f\x7f]', '') | regex_replace('(?i)(https?://)[^/\s@]+@', '\1[redacted]@') }}
+      vars:
+        newline: "\n"
+        failure_output: >-
+          {{ (post_install_result.stdout_lines | default([]) + post_install_result.stderr_lines | default([])
+              + (ansible_failed_result.stderr_lines | default([]) if ansible_failed_task.register | default('') != 'post_install_result' else []))
+              | join(newline) }}
 
   always:
     - name: "Remove the private working directory"

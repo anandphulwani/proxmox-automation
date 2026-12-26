@@ -84,6 +84,15 @@ Use one of the following commands to run the Ansible playbook:
 clear && sudo python playbook_runner.py
 ```
 
+The runner exits with `0` only when Ansible succeeds and the recap shows at least one processed
+host with no unresolved failures or unreachable hosts. A planned stop for an SSH rerun counts
+as success for that run. On failure, the runner reports the problem on stderr and returns
+Ansible's nonzero exit code when available, or `1` otherwise. Interrupting a Python prompt
+with Ctrl+C returns `130`.
+
+Runner data is temporary and isolated per run. Existing `artifacts/` and `env/` directories
+are left untouched. Run the local regression tests with `python3 -m unittest discover -s tests`.
+
 **Option 2: Using `ansible-playbook` Command**
 ```bash
 clear && TERMINAL_WIDTH=$(tput cols) && sudo ansible-playbook -e "terminal_width=${TERMINAL_WIDTH}" -i inventory.yml playbook.yml --ask-pass

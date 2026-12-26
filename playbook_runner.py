@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import os
 import re
-import shutil
-import ansible_runner
+import sys
 from getpass import getpass
+from tempfile import TemporaryDirectory
 
-playbook_on_task_start=None
+import ansible_runner
+
+playbook_on_task_start = None
+
 
 def event_handler(event):
     global playbook_on_task_start
@@ -33,6 +36,10 @@ def event_handler(event):
         print(event['stdout'])
         # pass
 
+    # Runner builds its final stats from the events this callback asks it to save.
+    return event['event'] == 'playbook_on_stats'
+
+
 def prompt_boolean(question):
     while True:
         answer = input(f"{question} (yes/no): ").strip().lower()
@@ -43,34 +50,61 @@ def prompt_boolean(question):
         print("Invalid input. Please enter 'yes' or 'no'.")
 
 
-def run_playbook(playbook_path, inventory_path, ssh_password, extra_vars):
-    r = ansible_runner.run_async(
-        private_data_dir='.',
-        inventory=inventory_path,
-        playbook=playbook_path,
-        quiet=True,
-        event_handler=event_handler,
-        artifact_dir=None,
-        rotate_artifacts=1,
-        passwords={'conn_pass': ssh_password},
-        extravars=extra_vars,  # Pass extra vars here
-    )
-    return r
+def playbook_exit_code(runner):
+    rc = runner.rc
+    if runner.status != 'successful' or rc != 0:
+        print(f"Automation failed (Ansible status={runner.status!r}, rc={rc}).", file=sys.stderr)
+        return rc if isinstance(rc, int) and 0 < rc <= 255 else 1
 
-if __name__ == "__main__":
+    # Ignored and rescued task failures are resolved by Ansible before the recap.
+    stats = runner.stats
+    if not stats:
+        print("Ansible did not produce a final play recap.", file=sys.stderr)
+        return 1
+    if not stats.get('processed'):
+        print("Ansible reported no processed hosts. Check the inventory and host selection.", file=sys.stderr)
+        return 1
+    if any(stats.get('failures', {}).values()) or any(stats.get('dark', {}).values()):
+        print("Ansible reported failed or unreachable hosts in the recap.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_playbook(playbook_path, inventory_path, ssh_password, extra_vars):
+    # Keep Runner's files private to this invocation and read the recap before cleanup.
+    with TemporaryDirectory(prefix='proxmox-runner-') as data_dir:
+        runner = ansible_runner.run(
+            private_data_dir=data_dir,
+            project_dir=os.getcwd(),
+            inventory=inventory_path,
+            playbook=playbook_path,
+            quiet=True,
+            event_handler=event_handler,
+            suppress_env_files=True,
+            passwords={'conn_pass': ssh_password},
+            extravars=extra_vars,
+        )
+        return playbook_exit_code(runner)
+
+
+def main():
     playbook_path = 'playbook.yml'
     inventory_path = os.path.abspath('inventory.yml')
     ssh_password = getpass(prompt='Enter SSH password: ')
-    
+
     extra_vars = {
         'is_public_server_from_3rd_party': prompt_boolean("Is this a public server rented from a third party?"),
         'is_proxmox_accessed_directly': prompt_boolean("Do you access Proxmox directly, without port forwarding?"),
     }
-    
-    runner = run_playbook(playbook_path, inventory_path, ssh_password, extra_vars)
-    runner[0].join()  # Ensure the thread finishes
+    return run_playbook(playbook_path, inventory_path, ssh_password, extra_vars)
 
-    # Cleanup artifacts directory
-    artifacts_dir = os.path.join('.', 'artifacts')
-    if os.path.exists(artifacts_dir):
-        shutil.rmtree(artifacts_dir)
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nAutomation interrupted.", file=sys.stderr)
+        sys.exit(130)
+    except Exception as exc:
+        print(f"Automation failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+        sys.exit(1)

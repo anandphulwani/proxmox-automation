@@ -89,7 +89,7 @@
     # `Virtualization and VT-d enabled` (will run only once, until forced)
     - name: ""
       import_tasks: pre_tasks/virtualization_vtd_enabled.yml
-      when: not is_public_server_from_3rd_party
+      when: not server_is_rented
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -119,7 +119,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Post install script`, Caller block"
       include_tasks: tasks/post_install_script.yml
-      when: is_condition_post_install_script
+      when: is_condition_post_install_script | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -130,7 +130,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Update and upgrade`, Caller block"
       include_tasks: tasks/update_and_upgrade.yml
-      when: is_condition_update_and_upgrade
+      when: is_condition_update_and_upgrade | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -141,7 +141,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Install common packages`, Caller block"
       include_tasks: tasks/install_common_packages.yml
-      when: is_condition_install_common_packages
+      when: is_condition_install_common_packages | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -152,7 +152,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `SSH Login with Key`, Caller block"
       include_tasks: tasks/ssh_login_with_key.yml
-      when: is_condition_ssh_login_with_key and not ansible_check_mode
+      when: (is_condition_ssh_login_with_key | bool) and not ansible_check_mode
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -163,7 +163,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Timezone`, Caller block"
       include_tasks: tasks/timezone.yml
-      when: is_condition_timezone
+      when: is_condition_timezone | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -174,7 +174,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Update time from NTP`, Caller block"
       include_tasks: tasks/update_time_from_ntp.yml
-      when: is_condition_update_time_from_ntp
+      when: is_condition_update_time_from_ntp | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -185,7 +185,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Hostname`, Caller block"
       include_tasks: tasks/hostname.yml
-      when: is_condition_hostname
+      when: is_condition_hostname | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -196,7 +196,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `WebGUI Port`, Caller block"
       include_tasks: tasks/webgui_port.yml
-      when: is_condition_webgui_port
+      when: is_condition_webgui_port | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -207,7 +207,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Smartctl`, Caller block"
       include_tasks: tasks/smartctl.yml
-      when: is_condition_smartctl
+      when: is_condition_smartctl | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -218,7 +218,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `VLAN aware`, Caller block"
       include_tasks: tasks/vlan_aware.yml
-      when: is_condition_vlan_aware
+      when: is_condition_vlan_aware | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -229,7 +229,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `IOMMU`, Caller block"
       include_tasks: tasks/iommu.yml
-      when: is_condition_iommu
+      when: is_condition_iommu | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -240,7 +240,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `IOMMU modules`, Caller block"
       include_tasks: tasks/iommu_modules.yml
-      when: is_condition_iommu_modules
+      when: is_condition_iommu_modules | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -251,7 +251,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `ISO Images`, Caller block"
       include_tasks: tasks/iso_images.yml
-      when: is_condition_iso_images
+      when: is_condition_iso_images | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -262,7 +262,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Email From`, Caller block"
       include_tasks: tasks/email_from.yml
-      when: is_condition_email_from
+      when: is_condition_email_from | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -273,7 +273,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Email To`, Caller block"
       include_tasks: tasks/email_to.yml
-      when: is_condition_email_to
+      when: is_condition_email_to | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -284,7 +284,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Postfix`, Caller block"
       include_tasks: tasks/postfix.yml
-      when: is_condition_postfix
+      when: is_condition_postfix | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -295,7 +295,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `ZFS Notifications`, Caller block"
       include_tasks: tasks/zfs_notifications.yml
-      when: is_condition_zfs_notifications
+      when: is_condition_zfs_notifications | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -306,7 +306,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `SSL Certificates`, Caller block"
       include_tasks: tasks/ssl_certificates.yml
-      when: is_condition_ssl_certificates
+      when: is_condition_ssl_certificates | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -317,7 +317,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Fail2ban`, Caller block"
       include_tasks: tasks/fail2ban.yml
-      when: is_condition_fail2ban
+      when: is_condition_fail2ban | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -328,7 +328,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Modify Add Network Adapters`, Caller block"
       include_tasks: tasks/modify_add_network_adapters.yml
-      when: is_condition_modify_add_network_adapters
+      when: is_condition_modify_add_network_adapters | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -339,7 +339,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Patch Network Dialogbox`, Caller block"
       include_tasks: tasks/patch_network_dialogbox.yml
-      when: is_condition_patch_network_dialogbox
+      when: is_condition_patch_network_dialogbox | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -350,7 +350,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Setting up LAN and Internet Bridge`, Caller block"
       include_tasks: tasks/setting_up_lan_and_internet_bridge.yml
-      when: is_condition_setting_up_lan_and_internet_bridge
+      when: is_condition_setting_up_lan_and_internet_bridge | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -361,7 +361,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Storage`, Caller block"
       include_tasks: tasks/storage.yml
-      when: is_condition_storage
+      when: is_condition_storage | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -372,7 +372,7 @@
 
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Enable Tags view in Dashboard`, Caller block"
       include_tasks: tasks/enable_tags_view_in_dashboard.yml
-      when: is_condition_enable_tags_view_in_dashboard
+      when: is_condition_enable_tags_view_in_dashboard | bool
 
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
@@ -380,4 +380,4 @@
     # `Post Completion Tasks and Cleanup`
     - name: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task: `Post Completion Tasks and Cleanup`, Caller block"
       include_tasks: tasks/post_completion_tasks_and_cleanup.yml
-      when: is_condition_post_completion_tasks_and_cleanup
+      when: is_condition_post_completion_tasks_and_cleanup | bool

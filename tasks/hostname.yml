@@ -4,7 +4,7 @@
     section_name: "`Hostname`"
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Protect the original node before renaming"
-  when: is_condition_hostname and not ansible_check_mode
+  when: (is_condition_hostname | bool) and not ansible_check_mode
   vars:
     hostname_node_member: "etc/pve/nodes/{{ hostname_previous }}"
     hostname_pending_path: "{{ hostname_backup_root }}/pending"

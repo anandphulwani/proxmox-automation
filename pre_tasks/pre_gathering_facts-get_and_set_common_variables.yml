@@ -5,8 +5,8 @@
     already_installed_packages: []
     current_working_dir_result: null
     current_working_dir: null
-    is_public_server_from_3rd_party: null
-    is_proxmox_accessed_directly: null
+    hosting_unspecified: "{{ is_public_server_from_3rd_party | default(none) is none }}"
+    access_unspecified: "{{ is_proxmox_accessed_directly | default(none) is none }}"
   changed_when: false
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Set `terminal_width` with a default value"
@@ -23,30 +23,44 @@
   set_fact:
     current_working_dir: "{{ current_working_dir_result.stdout }}"
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Prompt to check whether it is a public hosted rented server from a 3rd party (yes/no)"
-  pause:
-    prompt: "Is it a public hosted rented server from a 3rd party? (yes/no)"
-  register: is_public_server_from_3rd_party_prompt
-  until: is_public_server_from_3rd_party_prompt.user_input in ["yes", "no"]
-  retries: 3
-  delay: 1
-  when: is_public_server_from_3rd_party is not defined
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Resolve hosting and SSH access options"
+  vars:
+    boolean_answers: ['yes', 'no', 'true', 'false', 'on', 'off', '1', '0']
+  block:
+    - name: Validate supplied options before prompting
+      ansible.builtin.assert:
+        that:
+          - hosting_unspecified or is_public_server_from_3rd_party | string | trim | lower in boolean_answers
+          - access_unspecified or is_proxmox_accessed_directly | string | trim | lower in boolean_answers
+        fail_msg: "Set is_public_server_from_3rd_party and is_proxmox_accessed_directly to yes/no, true/false, on/off or 1/0."
+        quiet: true
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Convert `is_public_server_from_3rd_party` user input to lowercase and assign value directly to the variable."
-  set_fact:
-    is_public_server_from_3rd_party: "{{ is_public_server_from_3rd_party_prompt.user_input.lower() | default('') }}"
-  when: is_public_server_from_3rd_party is not defined
+    # pause runs once per batch. Apply the shared answer only to hosts missing that option.
+    - name: Ask about hosting if unspecified
+      ansible.builtin.pause:
+        prompt: "Is this a public server rented from a third party? (yes/no, Enter for no)"
+      register: hosting_prompt
+      run_once: true
+      until: hosting_prompt.user_input | trim | lower in boolean_answers + ['']
+      retries: 3
+      delay: 1
+      when: true in (ansible_play_batch | map('extract', hostvars, 'hosting_unspecified'))
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Prompt to check whether proxmox is accessed directly(yes) or via port forwarding/nested proxmox vm(no)"
-  pause:
-    prompt: "Is proxmox accessed directly(yes) or via port forwarding/nested proxmox vm(no)?"
-  register: is_proxmox_accessed_directly_prompt
-  until: is_proxmox_accessed_directly_prompt.user_input in ["yes", "no"]
-  retries: 3
-  delay: 1
-  when: is_proxmox_accessed_directly is not defined
+    - name: Ask about SSH access if unspecified
+      ansible.builtin.pause:
+        prompt: "Do you access Proxmox directly, without port forwarding? (yes/no, Enter to auto-detect)"
+      register: access_prompt
+      run_once: true
+      until: access_prompt.user_input | trim | lower in boolean_answers + ['']
+      retries: 3
+      delay: 1
+      when: true in (ansible_play_batch | map('extract', hostvars, 'access_unspecified'))
 
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Convert `is_proxmox_accessed_directly` user input to lowercase and assign value directly to the variable."
-  set_fact:
-    is_proxmox_accessed_directly: "{{ is_proxmox_accessed_directly_prompt.user_input.lower() | default('') }}"
-  when: is_proxmox_accessed_directly is not defined
+    # Extra vars outrank set_fact. Keep the normalized values separate from the inputs.
+    - name: Store boolean choices and leave automatic SSH detection available
+      vars:
+        hosting_answer: "{{ hosting_prompt.user_input | default('') if hosting_unspecified else is_public_server_from_3rd_party }}"
+        access_answer: "{{ access_prompt.user_input | default('') if access_unspecified else is_proxmox_accessed_directly }}"
+      ansible.builtin.set_fact:
+        server_is_rented: "{{ hosting_answer | string | trim | default('no', true) | bool }}"
+        ssh_direct_override: "{{ access_answer | string | trim | bool if access_answer | string | trim != '' else omit }}"

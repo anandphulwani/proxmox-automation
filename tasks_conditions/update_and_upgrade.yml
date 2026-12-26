@@ -4,7 +4,7 @@
     section_name: "`Update and upgrade`"
     ignore_if_last_run_within: "24 hours ago"
     is_recent_update_and_upgrade_result: null
-    is_recent_update_and_upgrade: null
+    is_recent_update_and_upgrade: false
   changed_when: false
   failed_when: false
 
@@ -17,9 +17,9 @@
 
 - name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Set the `is_recent_update_and_upgrade` from `is_recent_update_and_upgrade_result`"
   set_fact:
-    is_recent_update_and_upgrade: "{{ is_recent_update_and_upgrade_result.stdout }}"
+    is_recent_update_and_upgrade: "{{ is_recent_update_and_upgrade_result.stdout | trim | lower == 'true' }}"
 
 - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Set `is_condition_update_and_upgrade` based on conditions"
   set_fact:
     is_condition_update_and_upgrade: true
-  when: is_recent_update_and_upgrade != true
+  when: not is_recent_update_and_upgrade

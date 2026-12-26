@@ -89,6 +89,15 @@ clear && sudo python playbook_runner.py
 clear && TERMINAL_WIDTH=$(tput cols) && sudo ansible-playbook -e "terminal_width=${TERMINAL_WIDTH}" -i inventory.yml playbook.yml --ask-pass
 ```
 
+Both commands accept `yes/no`, `true/false`, `on/off` or `1/0` for the hosting and SSH access questions.
+To skip these two prompts with `ansible-playbook`, set both options in the inventory or add
+`-e "is_public_server_from_3rd_party=no is_proxmox_accessed_directly=yes"` for a self-hosted node with direct access.
+Use `is_proxmox_accessed_directly=no` for port forwarding.
+
+With `ansible-playbook`, pressing Enter or running without interactive input keeps the virtualization
+reminder enabled and lets SSH detect direct access from the connected address and port.
+Each answer applies only to hosts missing that setting.
+
 **Completing the SSH migration**
 
 Start with the working external port in `inventory.yml` and keep an existing SSH session open.

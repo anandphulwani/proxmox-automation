@@ -44,7 +44,7 @@
 
 # Run the same read-only checks again after archiving, just before committing any changes.
 - name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Prepare standalone node and host mapping checks"
-  when: is_condition_hostname
+  when: is_condition_hostname | bool
   ansible.builtin.set_fact:
     hostname_preflight: |
       import hashlib
@@ -146,10 +146,10 @@
   register: hostname_inspection
   changed_when: false
   check_mode: false
-  when: is_condition_hostname
+  when: is_condition_hostname | bool
 
 - name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Record the verified rename plan"
   ansible.builtin.set_fact:
     hostname_plan: "{{ hostname_inspection.stdout | from_json }}"
   no_log: true
-  when: is_condition_hostname
+  when: is_condition_hostname | bool

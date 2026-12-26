@@ -33,6 +33,16 @@ def event_handler(event):
         print(event['stdout'])
         # pass
 
+def prompt_boolean(question):
+    while True:
+        answer = input(f"{question} (yes/no): ").strip().lower()
+        if answer in {"yes", "true", "on", "1"}:
+            return True
+        if answer in {"no", "false", "off", "0"}:
+            return False
+        print("Invalid input. Please enter 'yes' or 'no'.")
+
+
 def run_playbook(playbook_path, inventory_path, ssh_password, extra_vars):
     r = ansible_runner.run_async(
         private_data_dir='.',
@@ -52,23 +62,10 @@ if __name__ == "__main__":
     inventory_path = os.path.abspath('inventory.yml')
     ssh_password = getpass(prompt='Enter SSH password: ')
     
-    # Prompt user for input in Python and pass it to Ansible
-    public_server_input = input("Is it a public hosted rented server from a 3rd party? (yes/no): ").strip().lower()
-    
-    # Ensure valid input
-    while public_server_input not in ["yes", "no"]:
-        print("Invalid input. Please enter 'yes' or 'no'.")
-        public_server_input = input("Is it a public hosted rented server from a 3rd party? (yes/no): ").strip().lower()
-
-    # Prompt user for input in Python and pass it to Ansible
-    proxmox_accessed_directly_input = input("Is proxmox accessed directly(yes) or via port forwarding/nested proxmox vm(no)?: ").strip().lower()
-    
-    # Ensure valid input
-    while proxmox_accessed_directly_input not in ["yes", "no"]:
-        print("Invalid input. Please enter 'yes' or 'no'.")
-        proxmox_accessed_directly_input = input("Is proxmox accessed directly(yes) or via port forwarding/nested proxmox vm(no)?: ").strip().lower()
-
-    extra_vars = {'is_public_server_from_3rd_party': public_server_input, 'is_proxmox_accessed_directly': proxmox_accessed_directly_input}
+    extra_vars = {
+        'is_public_server_from_3rd_party': prompt_boolean("Is this a public server rented from a third party?"),
+        'is_proxmox_accessed_directly': prompt_boolean("Do you access Proxmox directly, without port forwarding?"),
+    }
     
     runner = run_playbook(playbook_path, inventory_path, ssh_password, extra_vars)
     runner[0].join()  # Ensure the thread finishes

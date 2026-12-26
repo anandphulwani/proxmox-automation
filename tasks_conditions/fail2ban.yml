@@ -77,7 +77,7 @@
   set_fact:
     is_condition_fail2ban: true
   when:
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
     - accessControlpm_line_not_patched.rc == 0
 
 - name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Get current webgui port"
@@ -250,19 +250,19 @@
         | join('\n')
       }}
   when: 
-    - not is_condition_fail2ban 
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 015: {{ section_name }}, Split `action_and_filter_filenames_with_newlines` into a list"
   set_fact:
     action_and_filter_filenames_list: "{{ action_and_filter_filenames_with_newlines.split('\\n') | select('string') | list }}"
   when: 
-    - not is_condition_fail2ban 
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 016: {{ section_name }}, Join `action_and_filter_filenames_list` by space"
   set_fact:
     files_being_changed: "/etc/fail2ban/jail.local {{ action_and_filter_filenames_list | join(' ') }}"
   when: 
-    - not is_condition_fail2ban 
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 017: {{ section_name }}, Check if all the files being changed already exist"
   shell: "ls -1r {{ files_being_changed }} | head -n 1"
@@ -271,13 +271,13 @@
   changed_when: false
   failed_when: false
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Set `is_condition_fail2ban` based on conditions"
   set_fact:
     is_condition_fail2ban: true
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
     - recent_file_of_all_files_being_changed is skipped
       or (recent_file_of_all_files_being_changed.stderr_lines is defined and recent_file_of_all_files_being_changed.stderr_lines | length > 0)
 
@@ -288,13 +288,13 @@
   changed_when: false
   failed_when: false
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 020: {{ section_name }}, Set `is_condition_fail2ban` based on conditions"
   set_fact:
     is_condition_fail2ban: true
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
     - latest_datetime_task.stderr_lines is defined and latest_datetime_task.stderr_lines | length > 0
     
 
@@ -305,18 +305,18 @@
   changed_when: false
   failed_when: false
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
 
 - name: "{{ file_sno_type_prefix }} 022: {{ section_name }}, Set `is_run_file_older_than_any_file_being_changed` based on conditions"
   set_fact:
     is_run_file_older_than_any_file_being_changed: true
   when: 
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
     - is_any_file_being_changed_changed_after_run_file.rc is defined and is_any_file_being_changed_changed_after_run_file.rc != 0
 
 - name: "{{ file_sno_type_prefix }} 023: {{ section_name }}, Set `is_condition_fail2ban` based on conditions"
   set_fact:
     is_condition_fail2ban: true
   when:
-    - not is_condition_fail2ban
+    - not (is_condition_fail2ban | bool)
     - is_run_file_older_than_any_file_being_changed

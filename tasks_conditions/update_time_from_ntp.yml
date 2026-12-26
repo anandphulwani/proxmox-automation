@@ -4,7 +4,7 @@
     section_name: "`Update time from NTP`"
     ignore_if_last_run_within: "24 hours ago"
     is_recent_update_time_from_ntp_result: null
-    is_recent_update_time_from_ntp: null
+    is_recent_update_time_from_ntp: false
   changed_when: false
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Get the latest run file if exits and compare it with `ignore_if_last_run_within` value"
@@ -16,9 +16,9 @@
 
 - name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Set the `is_recent_update_time_from_ntp` from `is_recent_update_time_from_ntp_result`"
   set_fact:
-    is_recent_update_time_from_ntp: "{{ is_recent_update_time_from_ntp_result.stdout }}"
+    is_recent_update_time_from_ntp: "{{ is_recent_update_time_from_ntp_result.stdout | trim | lower == 'true' }}"
 
 - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Set `is_condition_update_time_from_ntp` based on conditions"
   set_fact:
     is_condition_update_time_from_ntp: true
-  when: is_recent_update_time_from_ntp != true
+  when: not is_recent_update_time_from_ntp

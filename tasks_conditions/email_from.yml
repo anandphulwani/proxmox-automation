@@ -2,11 +2,11 @@
   set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task_Condition:"
     section_name: "`Email From`"
-    etcPveDatacenterCfg_file_exists: null
+    etcPveDatacenterCfg_file_exists: false
     etcPveDatacenterCfg_slurped_file: null
     etcPveDatacenterCfg_content: null
-    datacenterCfg_email_from_already_exists: null
-    datacenterCfg_email_from_tag_exists: null
+    datacenterCfg_email_from_already_exists: false
+    datacenterCfg_email_from_tag_exists: false
   changed_when: false
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Check if `email_from` is defined and not empty"
@@ -22,12 +22,12 @@
 - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Check if `/etc/pve/datacenter.cfg` exists"
   stat:
     path: /etc/pve/datacenter.cfg
-  register: etcPveDatacenterCfg_file_exists
+  register: datacenter_cfg_stat
   changed_when: false
 
 - name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Convert `etcPveDatacenterCfg_file_exists` to a boolean value"
   set_fact:
-    etcPveDatacenterCfg_file_exists: "{{ etcPveDatacenterCfg_file_exists['stat']['exists'] | bool }}"
+    etcPveDatacenterCfg_file_exists: "{{ datacenter_cfg_stat.stat.exists }}"
 
 - name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Slurp the contents of `/etc/pve/datacenter.cfg`"
   slurp:

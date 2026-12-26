@@ -22,8 +22,7 @@
   ansible.builtin.set_fact:
     ssh_current_port: "{{ ssh_connection[3] }}"
     ssh_direct: >-
-      {{ (is_proxmox_accessed_directly | bool) if is_proxmox_accessed_directly | default(none) is not none
-         else ansible_host == ssh_connection[2] and ansible_port | int == ssh_connection[3] | int }}
+      {{ ssh_direct_override | default(ansible_host == ssh_connection[2] and ansible_port | int == ssh_connection[3] | int) }}
     ssh_test_context: "user={{ ansible_user }},addr={{ ssh_connection[0] }},host={{ ssh_connection[0] }},laddr={{ ssh_connection[2] }},lport={{ ssh_connection[3] }}"
 
 - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Read effective SSH settings including Include and Match rules"

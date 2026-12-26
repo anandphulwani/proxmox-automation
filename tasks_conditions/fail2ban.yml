@@ -2,10 +2,23 @@
   ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task_Condition:"
     section_name: "`Fail2ban`"
-    fail2ban_events: [successful, failed, banned]
+    fail2ban_events: [successful, failed, banned, unbanned, logout]
     fail2ban_reload_marker: /root/proxmox_automation_install/fail2ban-reload-pending
     # Previous versions prefixed some markers with a literal \n.
     fail2ban_legacy_blocks: '(?ms)^(?:\\n)?# BEGIN ANSIBLE MANAGED BLOCK: (webgui-success|webgui-fail|webgui-banned|sshd-success|sshd-fail|Added \[sshd\] enabled to True)\r?\n.*?^# END ANSIBLE MANAGED BLOCK: \1[ \t]*\r?\n?'
+
+- name: Detect the installed Proxmox VE manager
+  ansible.builtin.command: pveversion
+  register: fail2ban_pve
+  changed_when: false
+  check_mode: false
+
+- name: Limit the Fail2ban integration to Proxmox VE 9
+  ansible.builtin.assert:
+    that:
+      - fail2ban_pve.stdout is match('^pve-manager/9\.[0-9]+\.')
+    fail_msg: "Proxmox VE 9.x is required for this Fail2ban integration."
+    quiet: true
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Validate notification opt-in and SSH port"
   ansible.builtin.assert:
@@ -25,8 +38,30 @@
           - fail2ban_ntfy_urls | length > 0
           - fail2ban_ntfy_urls.keys() | difference(fail2ban_events) | length == 0
           - current_hostname is match('^[a-zA-Z0-9][a-zA-Z0-9.-]*\Z')
-        fail_msg: "Set fail2ban_ntfy_urls for successful, failed or banned events and check the node hostname."
+        fail_msg: "Set fail2ban_ntfy_urls for successful, failed, banned, unbanned or logout events and check the node hostname."
         quiet: true
+
+    - name: Validate per-event notification options
+      ansible.builtin.assert:
+        that:
+          - fail2ban_ntfy_geoip | default('disabled') in ['disabled', 'ipwhois']
+          - item is mapping and item.keys() | difference(fail2ban_events) | length == 0
+        quiet: true
+      loop:
+        - "{{ fail2ban_ntfy_priorities | default({}) }}"
+        - "{{ fail2ban_ntfy_tags | default({}) }}"
+        - "{{ fail2ban_ntfy_icons | default({}) }}"
+      no_log: true
+
+    - name: Validate priorities, emoji tags and optional HTTPS icons
+      ansible.builtin.assert:
+        that:
+          - (fail2ban_ntfy_priorities | default({})).get(item, 3) | string is match('^[1-5]\Z')
+          - (fail2ban_ntfy_tags | default({})).get(item, 'bell') is match('^[a-zA-Z0-9_+-]+(,[a-zA-Z0-9_+-]+)*\Z')
+          - item not in (fail2ban_ntfy_icons | default({})) or fail2ban_ntfy_icons[item] is match('^https://[a-zA-Z0-9.-]+(:[0-9]+)?/[a-zA-Z0-9_./%-]+\.(png|jpe?g)\Z')
+        fail_msg: "Check {{ item }} priority (1-5), comma-separated emoji tags and HTTPS PNG or JPEG icon."
+        quiet: true
+      loop: "{{ fail2ban_events }}"
 
     - name: Require HTTPS with one topic and no credentials or query parameters
       ansible.builtin.assert:
@@ -47,7 +82,7 @@
 - name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check required packages"
   ansible.builtin.command:
     argv: [dpkg-query, -W, '-f=${db:Status-Status}', "{{ item }}"]
-  loop: "{{ ['fail2ban'] + (['curl'] if fail2ban_alerts else []) }}"
+  loop: [fail2ban]
   register: fail2ban_packages
   check_mode: false
   changed_when: false
@@ -62,18 +97,348 @@
   failed_when: webgui_port_current.stdout is not match('^[0-9]{1,5}\Z')
 
 - name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Check whether successful WebGUI logins need client IP logging"
-  ansible.builtin.command:
-    argv:
-      - grep
-      - -Eq
-      - 'PVE::Cluster::log_msg\(.*successful auth for user ''\$username''"\);'
-      - /usr/share/perl5/PVE/API2/AccessControl.pm
-    expand_argument_vars: false
-  register: accessControlpm_line_not_patched
-  changed_when: false
-  check_mode: false
-  failed_when: accessControlpm_line_not_patched.rc not in [0, 1]
   when: "'successful' in fail2ban_alerts"
+  block:
+    - name: Render a changed login handler on the node without installing a helper
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, '-', render]
+        stdin: |
+          """Render Proxmox ticket logging without modifying the source file."""
+          import re
+
+
+          START = "my sub create_ticket_do : prototype($$$$$) {"
+          AUTH = re.compile(
+              r"(?m)^    \} else \{\n"
+              r"        \(\$username, \$tfa_info\) = PVE::AccessControl::authenticate_user\(\s*"
+              r"\$username, \$pw_or_ticket, \$otp, \$tfa_challenge,?\s*\);\n"
+              r"(?=    \}$)"
+          )
+          ISSUED = "    my $csrftoken = PVE::AccessControl::assemble_csrf_prevention_token($username);"
+          FLAG = "    my $automation_fresh_login = 0;"
+          SET_FLAG = "        $automation_fresh_login = 1 unless defined($tfa_info);\n"
+          EVENT = """
+              if ($automation_fresh_login) {
+                  my $clientip = $rpcenv->get_client_ip() || '';
+                  syslog('info', "proxmox-automation fresh login from $clientip user=$username");
+              }"""
+          LOG = """PVE::Cluster::log_msg('info', 'root@pam', "successful auth for user '$username'");"""
+          PREVIOUS = """
+                  if (!$param->{path} && !$res->{NeedTFA}
+                      && !defined(PVE::AccessControl::verify_ticket($param->{password}, 1))) {
+                      my $clientip = $rpcenv->get_client_ip() || '';
+                      syslog('info', "proxmox-automation fresh login from $clientip");
+                  }"""
+
+
+          def pve_login_logging(source):
+              """Only edit known layouts. Never revalidate a password or change the ticket."""
+              if source.count(START) != 1:
+                  raise ValueError("Expected one Proxmox create_ticket_do handler")
+              head, body = source.split(START)
+              body, end, tail = body.partition("\n}")
+              if not end:
+                  raise ValueError("Missing end of create_ticket_do")
+              # Normalize our own prior changes before checking the vendor code.
+              body = body.replace("\n" + FLAG, "").replace(SET_FLAG, "").replace(EVENT, "")
+              body = body.replace(EVENT.replace(" user=$username", ""), "")
+              tail = tail.replace(LOG + PREVIOUS, LOG)
+              old_log = LOG.replace("""'");""", """' from $clientip");""")
+              tail = re.sub(r"(?m)^([ \t]*)my \$clientip = \$rpcenv->get_client_ip\(\) \|\| '';[ \t]*\n?[ \t]*"
+                            + re.escape(old_log), lambda m: m[1] + LOG, tail)
+              if (tail.count(LOG) != 1 or len(AUTH.findall(body)) != 1
+                      or body.count(ISSUED) != 1 or "PVE::AccessControl::verify_ticket(" not in body
+                      or "proxmox-automation fresh login" in body + tail
+                      or "$automation_fresh_login" in body):
+                  raise ValueError("Unrecognized Proxmox ticket logging. Review AccessControl.pm before patching.")
+              match = AUTH.search(body)
+              if not (match.end() < body.index("PVE::AccessControl::assemble_ticket(")
+                      < body.index(ISSUED) < body.index("return {")):
+                  raise ValueError("Unexpected ticket issuance order")
+              body = body[:match.end()] + SET_FLAG + body[match.end():]
+              return head + START + "\n" + FLAG + body.replace(ISSUED, ISSUED + EVENT) + end + tail
+
+
+          if __name__ == "__main__":
+              import base64
+              import sys
+              import difflib
+              import subprocess
+              import tempfile
+              from pathlib import Path
+
+              if not re.match(r"^pve-manager/9\.\d+\.", subprocess.check_output(["pveversion"], text=True)):
+                  raise SystemExit("Requires Proxmox VE 9.x")
+              path = Path("/usr/share/perl5/PVE/API2/AccessControl.pm")
+              original = path.read_text()
+              candidate = pve_login_logging(original)
+              if sys.argv[1:] == ["render"]:
+                  if candidate != original:
+                      print(base64.b64encode(candidate.encode()).decode())
+                  sys.exit(0)
+              with tempfile.TemporaryDirectory() as directory:
+                  preview = Path(directory) / path.name
+                  preview.write_text(candidate)
+                  subprocess.run(["perl", "-c", preview], check=True)
+              print("".join(difflib.unified_diff(original.splitlines(True), candidate.splitlines(True),
+                                                fromfile=str(path), tofile="preview")) or "Already patched")
+      register: fail2ban_login_render
+      check_mode: false
+      changed_when: false
+
+    - name: Check whether login logging has changed
+      ansible.builtin.set_fact:
+        fail2ban_patch_login: "{{ fail2ban_login_render.stdout | length > 0 }}"
+
+# Use the same code for the read-only plan and for applying or removing the changes.
+- name: Define the WebGUI logout handler
+  ansible.builtin.set_fact:
+    fail2ban_logout_code: |
+      """Preview, test or manage the authenticated WebGUI logout-click event."""
+      import difflib
+      import os
+      from pathlib import Path
+      import re
+      import shutil
+      import signal
+      import subprocess
+      import tempfile
+      import time
+
+
+      API = Path("/usr/share/perl5/PVE/API2/AccessControl.pm")
+      GUI = Path("/usr/share/pve-manager/js/pvemanagerlib.js")
+      STATE = Path("/root/pve-logout-trial")
+      MARK = "automation-logout"
+      ROUTE = """__PACKAGE__->register_method({
+          name => 'automation_logout',
+          path => 'automation-logout',
+          method => 'POST',
+          permissions => { user => 'all' },
+          allowtoken => 0,
+          description => "Record a WebGUI logout request.",
+          parameters => { additionalProperties => 0, properties => {} },
+          returns => { type => 'null' },
+          code => sub {
+              my $rpcenv = PVE::RPCEnvironment::get();
+              my $clientip = $rpcenv->get_client_ip() || '';
+              my $username = $rpcenv->get_user() || 'unknown';
+              syslog('info', "proxmox-automation logout requested from $clientip user=$username");
+              return undef;
+          },
+      });
+
+      """
+      BUTTON = re.compile(
+          r"(?m)^(?P<i>[ \t]*)text: gettext\('Logout'\),\n"
+          r"(?P=i)handler: function \(\) \{\n"
+          r"(?P=i)    PVE\.data\.ResourceStore\.loadData\(\[\], false\);\n"
+          r"(?P=i)    me\.showLogin\(\);"
+      )
+      CLICK = """if (me.automationLogoutPending) return;
+      me.automationLogoutPending = true;
+      try {
+          if (Proxmox.UserName && Proxmox.CSRFPreventionToken) {
+              await Promise.race([
+                  fetch('/api2/json/access/automation-logout', {
+                      method: 'POST', mode: 'same-origin', redirect: 'error',
+                      headers: { CSRFPreventionToken: Proxmox.CSRFPreventionToken },
+                  }),
+                  new Promise(resolve => setTimeout(resolve, 750)),
+              ]);
+          }
+      } catch (error) {
+          // Recording is optional. Always continue with local logout.
+      } finally {
+          me.automationLogoutPending = false;
+      }"""
+
+
+      def patch_api(source):
+          anchor = "my sub create_ticket_do : prototype($$$$$) {"
+          if source.count(anchor) != 1 or MARK in source:
+              raise ValueError("Unexpected or already patched Proxmox API")
+          return source.replace(anchor, ROUTE + anchor)
+
+
+      def patch_gui(source):
+          matches = list(BUTTON.finditer(source))
+          if len(matches) != 1 or MARK in source:
+              raise ValueError("Expected one stock Logout button")
+          match = matches[0]
+          indent = match["i"] + "    "
+          code = "\n".join(indent + line for line in CLICK.splitlines())
+          handler = match[0].replace("handler: function () {", "handler: async function () {\n" + code)
+          return source[:match.start()] + handler + source[match.end():]
+
+
+      def run(*cmd):
+          subprocess.run(cmd, check=True)
+
+
+      def desired_source(path, source, enabled):
+          """Remove only our exact changes before checking the desired state."""
+          if path == API:
+              previous = ROUTE.replace("        my $username = $rpcenv->get_user() || 'unknown';\n", "").replace(" user=$username", "")
+              clean = source.replace(ROUTE, "", 1).replace(previous, "", 1)
+              patch = patch_api
+          else:
+              clean = source
+              marker = re.search(r"(?m)^([ \t]*)if \(me\.automationLogoutPending\) return;$", source)
+              if marker:
+                  code = "\n".join(marker[1] + line for line in CLICK.splitlines())
+                  clean = source.replace("handler: async function () {\n" + code + "\n",
+                                         "handler: function () {\n", 1)
+              patch = patch_gui
+          if MARK in clean or "me.automationLogoutPending" in clean:
+              raise ValueError(f"Unrecognized logout code in {path}. Review before changing it.")
+          return patch(clean) if enabled else clean
+
+
+      def manage(enabled, apply):
+          if STATE.exists():
+              raise RuntimeError("Restore the outstanding logout trial before using the playbook")
+          changes = {}
+          for path in (API, GUI):
+              if not enabled and not path.exists():
+                  continue
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError(f"Expected regular file {path}")
+              old = path.read_text()
+              new = desired_source(path, old, enabled)
+              if new != old:
+                  changes[path] = (old, new)
+          if not changes:
+              print("unchanged")
+              return
+          if not apply:
+              print("pending")
+              return
+          backup = Path("/root/proxmox_automation_install/backups") / f"logout-{time.time_ns()}"
+          backup.mkdir(mode=0o700, parents=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              for path, (old, new) in changes.items():
+                  run("cp", "-a", path, backup / path.name)
+                  candidate = Path(tmp) / path.name
+                  run("cp", "-a", path, candidate)
+                  candidate.write_text(new)
+                  if path == API:
+                      run("perl", "-c", candidate)
+                  elif shutil.which("node"):
+                      run("node", "--check", candidate)
+              installed = []
+              try:
+                  for path, (old, new) in changes.items():
+                      if path.read_text() != old:
+                          raise RuntimeError(f"{path} changed during installation")
+                      install(Path(tmp) / path.name, path)
+                      installed.append(path)
+                  run("systemctl", "reload", "pveproxy")
+                  run("systemctl", "is-active", "--quiet", "pveproxy")
+              except Exception:
+                  for path in reversed(installed):
+                      if path.read_text() == changes[path][1]:
+                          install(backup / path.name, path)
+                  if installed:
+                      run("systemctl", "reload", "pveproxy")
+                  raise
+          print(f"Updated logout logging. Backup in {backup}")
+
+
+      def install(src, dst):
+          with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+              new = Path(tmp) / dst.name
+              run("cp", "-a", src, new)
+              os.replace(new, dst)
+
+
+      def restore():
+          for path in (GUI, API):
+              original = STATE / path.name
+              patched = STATE / ("new-" + path.name)
+              if path.read_bytes() == original.read_bytes():
+                  continue
+              if path.read_bytes() != patched.read_bytes():
+                  raise RuntimeError(f"{path} changed outside this trial. Inspect {STATE}.")
+              install(original, path)
+          run("systemctl", "reload", "pveproxy")
+          run("systemctl", "is-active", "--quiet", "pveproxy")
+          STATE.rename(STATE.with_name(STATE.name + ".finished." + str(time.time_ns())))
+          print("Original files restored and pveproxy reloaded.")
+
+
+      def main():
+          import argparse
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument("mode", choices=["preview", "trial", "restore", "plan-on", "plan-off",
+                                               "apply-on", "apply-off"], nargs="?", default="preview")
+          mode = parser.parse_args().mode
+          if mode != "restore" and not re.match(r"^pve-manager/9\.\d+\.", subprocess.check_output(["pveversion"], text=True)):
+              raise SystemExit("Requires Proxmox VE 9.x")
+          if mode.startswith(("plan-", "apply-")):
+              manage(mode.endswith("-on"), mode.startswith("apply-"))
+              return
+          if mode == "restore":
+              restore()
+              return
+          with tempfile.TemporaryDirectory() as tmp:
+              changes = {}
+              for path, patch in ((API, patch_api), (GUI, patch_gui)):
+                  if path.is_symlink() or not path.is_file():
+                      raise ValueError(f"Expected regular file {path}")
+                  old = path.read_text()
+                  new = patch(old)
+                  candidate = Path(tmp) / path.name
+                  shutil.copy2(path, candidate)
+                  candidate.write_text(new)
+                  changes[path] = (old, candidate)
+                  if path == API:
+                      run("perl", "-c", candidate)
+                  elif shutil.which("node"):
+                      run("node", "--check", candidate)
+                  print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                                     fromfile=str(path), tofile="preview", n=1)))
+              if mode == "preview":
+                  return
+              run("systemctl", "is-active", "--quiet", "pveproxy")
+              if subprocess.run(["systemctl", "is-active", "--quiet", "fail2ban"]).returncode != 3:
+                  raise RuntimeError("Trial requires inactive Fail2ban")
+              STATE.mkdir(mode=0o700)
+              for path, (old, candidate) in changes.items():
+                  run("cp", "-a", path, STATE / path.name)
+                  if (STATE / path.name).read_text() != old:
+                      raise RuntimeError(f"{path} changed before installation")
+                  run("cp", "-a", candidate, STATE / ("new-" + path.name))
+              try:
+                  for sig in (signal.SIGHUP, signal.SIGTERM):
+                      signal.signal(sig, signal.default_int_handler)
+                  for path, (old, candidate) in changes.items():
+                      if path.read_text() != old:
+                          raise RuntimeError(f"{path} changed during installation")
+                      install(candidate, path)
+                  run("systemctl", "reload", "pveproxy")
+                  run("systemctl", "is-active", "--quiet", "pveproxy")
+                  start = int(time.time())
+                  print("Trial ready for 3 minutes. Open a new private window, hard-refresh, log in and click Logout once.", flush=True)
+                  time.sleep(180)
+                  run("journalctl", "--since", f"@{start}", "-u", "pveproxy", "-u", "pvedaemon",
+                      "--no-pager", "-o", "short-iso", "--grep=proxmox-automation logout requested|successful auth for user|automation-logout")
+              finally:
+                  for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                      signal.signal(sig, signal.SIG_IGN)
+                  restore()
+
+
+      if __name__ == "__main__":
+          main()
+
+- name: Check for missing or obsolete WebGUI logout logging
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, '-', "plan-{{ 'on' if 'logout' in fail2ban_alerts else 'off' }}"]
+    stdin: "{{ fail2ban_logout_code }}"
+  register: fail2ban_logout_plan
+  check_mode: false
+  changed_when: false
 
 # Keep the actual ban actions independent of optional notifications.
 - name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Define the managed jails and authentication filters"
@@ -89,8 +454,8 @@
         findtime = 2d
         bantime = 30d
         action = %(action_)s
-        {% if 'banned' in fail2ban_alerts %}
-                 notify-ntfy-on-banned-sshd-auth-action
+        {% if 'banned' in fail2ban_alerts or 'unbanned' in fail2ban_alerts %}
+                 proxmox_ntfy.py[service=sshd, event=banned]
         {% endif %}
 
         [webgui-banned]
@@ -99,75 +464,246 @@
         backend = systemd
         filter = notify-ntfy-on-failed-and-banned-webgui-auth-filter
         maxretry = 3
-        findtime = 2d
+        findtime = 10m
         bantime = 30d
         action = %(action_)s
-        {% if 'banned' in fail2ban_alerts %}
-                 notify-ntfy-on-banned-webgui-auth-action
+        {% if 'banned' in fail2ban_alerts or 'unbanned' in fail2ban_alerts %}
+                 proxmox_ntfy.py[service=webgui, event=banned]
         {% endif %}
         {% for service in ['webgui', 'sshd'] %}
-        {% for event in ['successful', 'failed'] if event in fail2ban_alerts %}
+        {% for event in ['successful', 'failed', 'logout'] if event in fail2ban_alerts %}
 
-        [{{ service }}-{{ 'success' if event == 'successful' else 'fail' }}]
+        [{{ service }}-{{ {'successful': 'success', 'failed': 'fail', 'logout': 'logout'}[event] }}]
         enabled = true
         port = {{ ssh_port_new | int if service == 'sshd' else 'https,http,' ~ webgui_port_current.stdout }}
         backend = systemd
-        filter = notify-ntfy-on-{{ 'successful' if event == 'successful' else 'failed-and-banned' }}-{{ service }}-auth-filter
-        action = notify-ntfy-on-{{ event }}-{{ service }}-auth-action
+        filter = notify-ntfy-on-{{ 'failed-and-banned' if event == 'failed' else event }}-{{ service }}-auth-filter
+        action = proxmox_ntfy.py[service={{ service }}, event={{ event }}]
         maxretry = 1
-        findtime = 1
-        bantime = 1
+        # Allow for journal and scheduler delays. Only the notification is coalesced.
+        findtime = 30
+        bantime = 5
         {% endfor %}
         {% endfor %}
       filter.d/notify-ntfy-on-failed-and-banned-webgui-auth-filter.conf: |
         [Definition]
-        failregex = pvedaemon\[.* authentication failure; rhost=<HOST> user=.* msg=.*
-        ignoreregex =
+        failregex = ^\s*(?:\S+\s+)?pvedaemon\[\d+\]:\s+authentication failure; rhost=<ADDR> user=.* msg=.*$
+        # Match only the complete server error. Keep generic authentication failures.
+        ignoreregex = ^\s*(?:\S+\s+)?pvedaemon\[\d+\]:\s+authentication failure; rhost=\S+ user=\S* msg=401 permission denied - invalid PVE ticket\s*$
         journalmatch = _SYSTEMD_UNIT=pvedaemon.service
       filter.d/notify-ntfy-on-successful-webgui-auth-filter.conf: |-
         {% if 'successful' in fail2ban_alerts %}
         [Definition]
-        failregex = pvedaemon\[.*successful auth for user '.*' from <HOST>
+        failregex = ^\s*(?:\S+\s+)?pvedaemon\[\d+\]:\s+proxmox-automation fresh login from <ADDR>(?: user=\S+)?$
         ignoreregex =
         journalmatch = _SYSTEMD_UNIT=pvedaemon.service
         {% endif %}
       filter.d/notify-ntfy-on-successful-sshd-auth-filter.conf: |-
         {% if 'successful' in fail2ban_alerts %}
         [Definition]
-        failregex = sshd\[.*Accepted password for .* from <HOST> .*
+        failregex = ^\s*(?:\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Accepted (?:password|publickey|keyboard-interactive(?:/pam)?) for .+? from <ADDR> port \d+
         ignoreregex =
-        journalmatch = _SYSTEMD_UNIT=ssh.service
+        journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd-session
         {% endif %}
       filter.d/notify-ntfy-on-failed-and-banned-sshd-auth-filter.conf: |-
         {% if 'failed' in fail2ban_alerts %}
         [Definition]
-        failregex = sshd\[.*Failed password for .* from <HOST> .*
+        failregex = ^\s*(?:\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Failed (?:password|keyboard-interactive(?:/pam)?) for .+? from <ADDR> port \d+
         ignoreregex =
-        journalmatch = _SYSTEMD_UNIT=ssh.service
+        journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd-session
         {% endif %}
 
-# An empty value retires that managed file, including actions created by previous versions.
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Plan active and retired Fail2ban notification actions"
+      filter.d/notify-ntfy-on-logout-webgui-auth-filter.conf: |-
+        {% if 'logout' in fail2ban_alerts %}
+        [Definition]
+        failregex = ^\s*(?:\S+\s+)?pveproxy\[\d+\]:\s+proxmox-automation logout requested from <ADDR>(?: user=\S+)?$
+        ignoreregex =
+        journalmatch = _SYSTEMD_UNIT=pveproxy.service
+        {% endif %}
+      filter.d/notify-ntfy-on-logout-sshd-auth-filter.conf: |-
+        {% if 'logout' in fail2ban_alerts %}
+        [Definition]
+        failregex = ^\s*(?:\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Disconnected from user \S+ <ADDR> port \d+
+        ignoreregex =
+        journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd-session
+        {% endif %}
+
+# Retire old command actions and private curl files, including disabled events.
+- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Remove legacy notification files"
   ansible.builtin.set_fact:
-    fail2ban_files: "{{ fail2ban_files | combine({action_path: action_content if item.0 in fail2ban_alerts else ''}) }}"
+    fail2ban_files: "{{ fail2ban_files | combine({action_path: '', curl_path: ''}) }}"
   vars:
     action_path: "action.d/notify-ntfy-on-{{ item.0 }}-{{ item.1 }}-auth-action.conf"
-    action_content: |
-      [Definition]
-      actionban = /usr/bin/curl -q --proto '=https' --fail --silent --show-error --connect-timeout 5 --max-time 10 --output /dev/null --config /etc/fail2ban/proxmox-ntfy-{{ item.0 }}.curl --data-raw '{{ current_hostname }}: Proxmox {{ service }} {{ message }} IP: <ip>'
-    service: "{{ 'WebGUI' if item.1 == 'webgui' else 'SSH' }}"
-    message: "{{ {'successful': 'successful login from', 'failed': 'failed login from', 'banned': 'banned'}[item.0] }}"
-  loop: "{{ fail2ban_events | product(['webgui', 'sshd']) | list }}"
+    curl_path: "proxmox-ntfy-{{ item.0 }}.curl"
+  loop: "{{ ['successful', 'failed', 'banned', 'logout'] | product(['webgui', 'sshd']) | list }}"
 
-# Keep topic URLs out of Fail2ban commands, process arguments and Ansible logs.
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Plan private curl configuration for each destination"
+- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Plan private ntfy settings and Python action"
   ansible.builtin.set_fact:
-    fail2ban_files: "{{ fail2ban_files | combine({curl_path: curl_content if item in fail2ban_alerts else ''}) }}"
+    fail2ban_files: >-
+      {{ fail2ban_files | combine({
+        'action.d/proxmox_ntfy.py': fail2ban_ntfy_code if fail2ban_alerts else '',
+        'proxmox-ntfy.json': settings | to_json if fail2ban_alerts else ''
+      }) }}
   vars:
-    curl_path: "proxmox-ntfy-{{ item }}.curl"
-    curl_content: |
-      url = "{{ fail2ban_ntfy_urls[item] }}"
-  loop: "{{ fail2ban_events }}"
+    fail2ban_ntfy_code: |
+      """Fail2ban Python action. Never interpolate log data into a shell command."""
+      import datetime as dt
+      import http.client
+      import ipaddress
+      import json
+      import logging
+      from pathlib import Path
+      import queue
+      import re
+      import threading
+      import time
+      from urllib.parse import urlsplit
+
+      from fail2ban.server.action import ActionBase
+
+
+      CONFIG = Path("/etc/fail2ban/proxmox-ntfy.json")
+      LOG = logging.getLogger("fail2ban.proxmox_ntfy")
+      LABELS = {"successful": "Login successful", "failed": "Login failed",
+                "banned": "IP banned", "unbanned": "IP unbanned", "logout": "Logout requested"}
+
+
+      def username(matches, service):
+          patterns = ([r"\buser=([^\s]+)"] if service == "webgui" else [
+              r"(?:Accepted|Failed) \S+ for (?:invalid user )?(\S+) from ",
+              r"Disconnected from user (\S+) ", r"Invalid user (\S+) from "])
+          for line in reversed(matches.splitlines()):
+              for pattern in patterns:
+                  found = re.search(pattern, line)
+                  if found:
+                      # Only expose a bounded account name, never raw log text.
+                      return re.sub(r"[^\w.@+-]", "?", found[1][:96])
+          return "Unavailable"
+
+
+      def location(ip, provider):
+          if not ip.is_global or ip.is_multicast:
+              return "Non-public address", "N/A", "N/A"
+          if provider != "ipwhois":
+              return ("Lookup disabled",) * 3
+          conn = http.client.HTTPSConnection("ipwho.is", timeout=3)
+          try:
+              conn.request("GET", f"/{ip}?fields=success,country,city,connection.isp")
+              res = conn.getresponse()
+              if res.status == 200:
+                  data = json.loads(res.read(16384))
+                  if data.get("success") is True:
+                      return tuple(" ".join(str(v or "Unavailable").split())[:96] for v in
+                                   (data.get("country"), data.get("city"), (data.get("connection") or {}).get("isp")))
+          except (OSError, ValueError, AttributeError, http.client.HTTPException):
+              pass
+          finally:
+              conn.close()
+          return ("Unavailable",) * 3
+
+
+      def publish(config, event, service, addr, user, timestamp, failures, duration):
+          ip = ipaddress.ip_address(addr)
+          ip = getattr(ip, "ipv4_mapped", None) or ip
+          country, city, isp = location(ip, config["geoip"])
+          label = "Session disconnected" if (event, service) == ("logout", "sshd") else LABELS[event]
+          product = "WebGUI" if service == "webgui" else "SSH"
+          when = dt.datetime.fromtimestamp(timestamp, dt.timezone.utc).astimezone()
+          fields = [("Server", config["hostname"]), ("Proxmox VE", config["version"]),
+                    ("Service", product), ("Event", label), ("User", user), ("IP", ip),
+                    ("Country", country), ("City", city), ("ISP", isp),
+                    ("Date", when.date()), ("Time", when.strftime("%H:%M:%S %Z (%z)"))]
+          if event in ("banned", "unbanned"):
+              fields.extend([("Failures", failures), ("Configured ban", f"{duration} seconds")])
+          headers = {"Title": f'{config["hostname"]} - {product} - {label}',
+                     "Priority": str(config["priorities"][event]), "Tags": config["tags"][event],
+                     "Content-Type": "text/plain; charset=utf-8"}
+          if event in config["icons"]:
+              headers["Icon"] = config["icons"][event]
+          dest = urlsplit(config["urls"][event])
+          conn = http.client.HTTPSConnection(dest.hostname, dest.port, timeout=6)
+          try:
+              body = "\n".join(f"{key}: {value}" for key, value in fields).encode()
+              conn.request("POST", dest.path, body, headers)
+              if not 200 <= conn.getresponse().status < 300:
+                  LOG.warning("ntfy rejected %s %s", service, event)
+          finally:
+              conn.close()
+
+
+      class Action(ActionBase):
+          norestored = 1
+
+          def __init__(self, jail, name, service, event):
+              super().__init__(jail, name)
+              self.service, self.event = service, event
+              self.pending = queue.Queue(maxsize=64)
+              self.done = threading.Event()
+              self.worker = None
+              self.lock = threading.Lock()
+
+          def start(self):
+              with self.lock:
+                  if self.worker is None or not self.worker.is_alive():
+                      self.done.clear()
+                      self.worker = threading.Thread(target=self._deliver, daemon=True)
+                      self.worker.start()
+
+          def clearAllParams(self):
+              # Fail2ban tracks reloadable actions via this hook. Config is read per delivery.
+              pass
+
+          def reload(self, service, event):
+              self.service, self.event = service, event
+
+          def stop(self):
+              self.done.set()
+
+          def flush(self):
+              # Service shutdown and bulk flushes are not individual unban events.
+              return True
+
+          def _deliver(self):
+              while not self.done.is_set():
+                  try:
+                      item = self.pending.get(timeout=1)
+                  except queue.Empty:
+                      continue
+                  try:
+                      config = json.loads(CONFIG.read_text())
+                      if item[0] in config["urls"]:
+                          publish(config, *item)
+                  except Exception as exc:
+                      # Errors from HTTP clients can include private topic URLs.
+                      LOG.warning("ntfy delivery failed for %s (%s)", item[0], type(exc).__name__)
+                  finally:
+                      self.pending.task_done()
+
+          def _enqueue(self, event, info):
+              self.start()  # An action added to a running jail may receive no start callback.
+              timestamp = time.time() if event == "unbanned" else float(info["time"])
+              try:
+                  self.pending.put_nowait((event, self.service, str(info["ip"]),
+                                           username(info.get("matches", ""), self.service),
+                                           timestamp, info["failures"], info["bantime"]))
+              except queue.Full:
+                  LOG.warning("ntfy queue full for %s %s", self.service, event)
+
+          def ban(self, aInfo):
+              if not aInfo.get("restored"):
+                  self._enqueue(self.event, aInfo)
+
+          def unban(self, aInfo):
+              if self.event == "banned":
+                  self._enqueue("unbanned", aInfo)
+    settings:
+      hostname: "{{ current_hostname }}"
+      version: "{{ fail2ban_pve.stdout.split('/')[1] }}"
+      urls: "{{ fail2ban_ntfy_urls }}"
+      geoip: "{{ fail2ban_ntfy_geoip | default('disabled') }}"
+      priorities: "{{ {'successful': 3, 'logout': 2, 'failed': 4, 'banned': 5, 'unbanned': 3} | combine(fail2ban_ntfy_priorities | default({})) }}"
+      tags: "{{ {'successful': 'white_check_mark', 'logout': 'door', 'failed': 'warning', 'banned': 'no_entry', 'unbanned': 'unlock'} | combine(fail2ban_ntfy_tags | default({})) }}"
+      icons: "{{ fail2ban_ntfy_icons | default({}) }}"
   no_log: true
 
 - name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Check for legacy jail blocks and unfinished reloads"
@@ -211,7 +747,7 @@
     - not (is_condition_fail2ban | bool)
     - >-
       fail2ban_missing | length > 0 or fail2ban_migrate or fail2ban_state.results[1].stat.exists or
-      accessControlpm_line_not_patched.rc | default(1) == 0 or
+      fail2ban_patch_login | default(false) or fail2ban_logout_plan.stdout | trim == 'pending' or
       (desired | length == 0 and item.stat.exists) or
       (desired | length > 0 and (item.stat.checksum | default('') != desired | hash('sha256')
                                 or item.stat.mode != '0600' or item.stat.uid != 0))

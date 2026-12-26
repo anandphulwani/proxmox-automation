@@ -28,12 +28,25 @@
         mode: '0600'
 
     - name: Add client IP logging only for enabled WebGUI login alerts
-      ansible.builtin.replace:
-        path: /usr/share/perl5/PVE/API2/AccessControl.pm
-        regexp: '^([ \t]*)(PVE::Cluster::log_msg\(.*successful auth for user ''\$username'')"\);'
-        replace: '\1my $clientip = $rpcenv->get_client_ip() || '''';\n\1\2 from $clientip");'
+      ansible.builtin.copy:
+        dest: /usr/share/perl5/PVE/API2/AccessControl.pm
+        content: "{{ fail2ban_login_render.stdout | b64decode }}"
+        mode: '0644'
+        validate: /usr/bin/perl -c %s
         backup: true
-      when: accessControlpm_line_not_patched.rc | default(1) == 0
+      when: fail2ban_patch_login | default(false)
+
+    - name: Load the updated login logging in Proxmox workers
+      ansible.builtin.systemd_service:
+        name: pvedaemon
+        state: reloaded
+      when: "'successful' in fail2ban_alerts and (fail2ban_patch_login or fail2ban_state.results[1].stat.exists)"
+
+    - name: Apply or remove the WebGUI logout event and reload pveproxy
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, '-', "apply-{{ 'on' if 'logout' in fail2ban_alerts else 'off' }}"]
+        stdin: "{{ fail2ban_logout_code }}"
+      when: fail2ban_logout_plan.stdout | trim == 'pending'
 
     - name: Remove only this playbook's old jail blocks and preserve local settings
       ansible.builtin.replace:
@@ -69,10 +82,51 @@
       ansible.builtin.command: fail2ban-client -t
       changed_when: false
 
-    - name: Reload Fail2ban without explicitly unbanning clients
-      ansible.builtin.systemd_service:
-        name: fail2ban
-        state: reloaded
+    # Ansible state=reloaded would start an intentionally stopped service.
+    - name: Check whether Fail2ban is already running
+      ansible.builtin.command: systemctl show fail2ban.service --property=ActiveState --value
+      register: fail2ban_active
+      changed_when: false
+
+    - name: Reload only a running Fail2ban service
+      ansible.builtin.command: systemctl reload fail2ban.service
+      when: fail2ban_active.stdout == 'active'
+
+    # Older Fail2ban releases can discard a newly added Python action when
+    # reloading a jail that was already running with the legacy curl action.
+    - name: Check notification actions after a live upgrade
+      when: fail2ban_active.stdout == 'active' and fail2ban_alerts | length > 0
+      block:
+        - name: Inspect the enabled notification jails
+          ansible.builtin.command:
+            argv: [fail2ban-client, get, "{{ item.jail }}", actions]
+          loop:
+            - {jail: sshd, service: sshd, event: banned}
+            - {jail: webgui-banned, service: webgui, event: banned}
+            - {jail: sshd-success, service: sshd, event: successful}
+            - {jail: webgui-success, service: webgui, event: successful}
+            - {jail: sshd-fail, service: sshd, event: failed}
+            - {jail: webgui-fail, service: webgui, event: failed}
+            - {jail: sshd-logout, service: sshd, event: logout}
+            - {jail: webgui-logout, service: webgui, event: logout}
+          when: item.event in fail2ban_alerts or (item.event == 'banned' and 'unbanned' in fail2ban_alerts)
+          register: fail2ban_live_actions
+          changed_when: false
+
+        - name: Attach any missing action without restarting the jail
+          ansible.builtin.command:
+            argv:
+              - fail2ban-client
+              - set
+              - "{{ item.item.jail }}"
+              - addaction
+              - proxmox_ntfy
+              - /etc/fail2ban/action.d/proxmox_ntfy.py
+              - "{{ {'service': item.item.service, 'event': item.item.event} | to_json }}"
+          loop: "{{ fail2ban_live_actions.results }}"
+          loop_control:
+            label: "{{ item.item.jail }}"
+          when: item is not skipped and 'proxmox_ntfy' not in item.stdout
 
     - name: Clear the pending marker after a successful reload
       ansible.builtin.file:

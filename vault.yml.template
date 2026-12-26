@@ -20,14 +20,40 @@ cloudflare_account_id: "<<cloudflare_account_id>>"
 cloudflare_api_token: "<<cloudflare_api_token>>"
 subdomain_name_of_server: "<<subdomain_name_of_server>>"
 public_ip_of_server: "<<public_ip_of_server>>"
-# External Fail2ban alerts are opt-in. Enable only the events you want to publish.
+# Proxmox VE 9.x only. Enable notifications and configure any subset of events.
 fail2ban_ntfy_enabled: false
 fail2ban_ntfy_urls: {}
 # Replace the empty mapping with your own HTTPS topic URLs, for example
 # fail2ban_ntfy_urls:
 #   successful: "https://alerts.example.org/<<successful_topic>>"
+#   logout: "https://alerts.example.org/<<logout_topic>>"  # WebGUI logout requests and SSH disconnects
 #   failed: "https://alerts.example.org/<<failed_topic>>"
 #   banned: "https://alerts.example.org/<<banned_topic>>"
+#   unbanned: "https://alerts.example.org/<<unbanned_topic>>"
+# 1 = minimum, 3 = default, 5 = maximum
+fail2ban_ntfy_priorities:
+  successful: 3
+  logout: 2
+  failed: 4
+  banned: 5
+  unbanned: 3
+# ntfy emoji short names. Separate multiple tags with commas.
+fail2ban_ntfy_tags:
+  successful: white_check_mark
+  logout: door
+  failed: warning
+  banned: no_entry
+  unbanned: unlock
+# Optional custom HTTPS images by event, in addition to emoji tags.
+fail2ban_ntfy_icons: {}
+# fail2ban_ntfy_icons:
+#   successful: "https://alerts.example.org/icons/login.png"
+#   logout: "https://alerts.example.org/icons/logout.png"
+#   failed: "https://alerts.example.org/icons/failure.png"
+#   banned: "https://alerts.example.org/icons/ban.png"
+#   unbanned: "https://alerts.example.org/icons/unban.png"
+# Set to ipwhois for country, city and ISP. Sends public client IPs to ipwho.is.
+fail2ban_ntfy_geoip: disabled
 iso_files_to_download:
   - name: <<name_of_iso_file1.iso>>
     url: <<url_of_file1>>

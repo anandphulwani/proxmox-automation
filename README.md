@@ -76,20 +76,102 @@ cp vault.yml.template vault.yml
 ### Step 4: Replace Values in `vault.yml`
 Replace the placeholder values in `vault.yml` with actual values. Look for all variables enclosed in `<< >>` and provide the appropriate values.
 
-#### Notification destinations
+#### Fail2ban and ntfy on Proxmox VE 9.x
+
+The Fail2ban stage checks `pveversion` before applying changes and stops on other
+major versions. This check does not hold back package updates. The login and logout
+patches also check the source layout. The sample node ran Proxmox VE 9.1.7.
 
 Fail2ban blocks SSH and WebGUI clients locally by default. To send alerts to [ntfy](https://docs.ntfy.sh/publish/),
 set `fail2ban_ntfy_enabled` to `true` and provide an HTTPS topic URL for each event you want.
-For example, to publish bans only, replace the example host and topic in these settings.
+Replace the example URLs in your private variables. Omit an event to disable it,
+or reuse the same URL for several events. Both SSH and WebGUI use these settings.
 
 ```yaml
 fail2ban_ntfy_enabled: true
 fail2ban_ntfy_urls:
+  successful: "https://alerts.example.org/your-private-login-topic"
+  logout: "https://alerts.example.org/your-private-logout-topic"
+  failed: "https://alerts.example.org/your-private-failure-topic"
   banned: "https://alerts.example.org/your-private-ban-topic"
+  unbanned: "https://alerts.example.org/your-private-unban-topic"
+fail2ban_ntfy_priorities: {successful: 3, logout: 2, failed: 4, banned: 5, unbanned: 3}
+fail2ban_ntfy_tags: {successful: white_check_mark, logout: door, failed: warning, banned: no_entry, unbanned: unlock}
+fail2ban_ntfy_icons:
+  banned: "https://alerts.example.org/icons/ban.png"
+fail2ban_ntfy_geoip: ipwhois
 ```
 
-The supported keys are `successful`, `failed` and `banned`. Each applies to both SSH and the WebGUI.
-An alert includes the node hostname, service, event and client IP. Use a server you trust,
+Priorities range from 1 to 5. Tags are comma-separated ntfy emoji names. Optional
+HTTPS PNG or JPEG icons are downloaded by the receiving client. See the
+[ntfy publishing guide](https://docs.ntfy.sh/publish/).
+
+The full example above sends public client IPs to [IPWhoIs](https://ipwhois.io/documentation)
+for approximate country, city and ISP data. Check provider terms and quotas before use.
+The default `disabled` setting and non-public addresses skip the lookup.
+Lookup failures leave location fields unavailable and delivery continues.
+
+| Event | When ntfy sends an alert |
+| --- | --- |
+| `successful` | SSH password, public key or keyboard-interactive login, or a fresh WebGUI/API ticket login. Renewals, permission checks and pending two-factor challenges are excluded. |
+| `logout` | The WebGUI reports an explicit logout request, or SSH reports a disconnect for an authenticated user. A connection loss can look like an SSH logout. |
+| `failed` | SSH password or keyboard-interactive failure, or a pvedaemon authentication failure except the explicit invalid-ticket error below. |
+| `banned` | A new SSH or WebGUI ban. Restoring an existing ban skips ntfy. |
+| `unbanned` | An individual SSH or WebGUI ban expires or is lifted. Bulk flushes and notification-only entries are excluded. |
+
+WebGUI bans last 30 days after three failures within 10 minutes. SSH retains its two-day
+window and 30-day ban. The shorter WebGUI window keeps failures from separate
+15-minute refreshes from accumulating. Both WebGUI failure jails ignore the exact
+message `401 permission denied - invalid PVE ticket`. Proxmox still rejects and logs
+the ticket. This message does not establish why the ticket was invalid, so this also
+excludes malformed tickets. Three rapid generic failures still count, including
+expired sessions that Proxmox logs as generic authentication failures. A failure
+and the resulting ban can each send an alert. The notification-only jails combine
+repeats of the same event for one service and IP within five seconds. Their log entries can say `Ban` even
+though only `sshd` and `webgui-banned` apply firewall rules in this configuration.
+
+The Fail2ban stage reloads a running service only. An existing stopped service stays
+stopped. A successful configuration test alone does not mean bans or alerts are active.
+
+The WebGUI can return HTTP 200 on a wrong password. A JSON ticket request can also
+be a fresh API login. The login alert therefore follows the credential branch in
+`create_ticket_do` and logs the client IP after ticket creation when no second
+factor remains pending. It leaves the standard Proxmox audit message intact.
+
+Enabling `logout` also installs an authenticated POST handler in `AccessControl.pm`
+and updates the desktop Logout button in `pvemanagerlib.js`. The button waits up
+to 750 ms for the request before continuing local logout. The event records a
+request, not proof that all sessions ended. Expiry and closing a tab do not
+trigger the button. A cached WebGUI may need a hard refresh.
+
+The playbook backs up both files under `/root/proxmox_automation_install/backups`
+and reloads `pveproxy` after changes. Removing the logout destination removes
+the managed button and API changes on the next run. Rerun after package updates.
+The login, logout and ntfy code lives in `tasks_conditions/fail2ban.yml`.
+Ansible passes the login and logout helpers directly to Python over standard input.
+When alerts are enabled, `tasks/fail2ban.yml` installs the inline notification
+action at `/etc/fail2ban/action.d/proxmox_ntfy.py` for Fail2ban to load.
+For a read-only preview on a test node, run the following from the repository
+with PyYAML installed, replacing `test-node` with the SSH host.
+
+```bash
+python3 tests/inline_sources.py pve_login | ssh root@test-node python3 -
+python3 tests/inline_sources.py pve_logout | ssh root@test-node python3 - preview
+```
+
+Enabling `successful` updates the logging in Proxmox's `AccessControl.pm`, validates it
+with Perl, backs up the old file and reloads `pvedaemon`. Rerun after Proxmox package
+updates that replace this file. Disabling alerts removes the managed notification
+actions and destinations. The extra local login logging remains until the package replaces it.
+Run `python3 tests/test_fail2ban.py` on a Linux development host with Ansible, PyYAML,
+Perl and Fail2ban installed to test the templates with synthetic events without sending alerts.
+
+Alerts include hostname, PVE version, service, event, account when available,
+client IP, server-local date, time and time zone. Ban events include the failure count
+and configured duration. The user field for failures is the attempted account.
+For multiple attempts it shows the latest available account. The Python action
+uses a bounded background queue so delivery delays do not block firewall actions.
+The root-only settings file is `/etc/fail2ban/proxmox-ntfy.json`. Use a server you trust,
 restrict access to the topic and keep the URLs private. Use `https://host[:port]/topic`
 without credentials or query parameters.
 

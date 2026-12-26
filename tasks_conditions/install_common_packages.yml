@@ -7,7 +7,6 @@
       - curl
       - git
       - expect
-      - curl
       - lsof
       - fail2ban # https://pve.proxmox.com/wiki/Fail2ban
       - cron

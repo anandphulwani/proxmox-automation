@@ -1,108 +1,297 @@
-# https://forum.proxmox.com/threads/setup-ssh-keys.93134/
-# https://forum.proxmox.com/threads/how-to-add-own-ssh-key-for-root-user.91195/
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`SSH Login with Key`"
-    is_local_public_key_file_content_added: null
-    is_config_modification_done: null
-    id_rsa_files: null
-    rsa_file_name: null
-    message_output: null
-  changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Backup current SSH config"
-  shell: mkdir -p /root/proxmox_automation_install/backups/etc/ssh/ && cp /etc/ssh/sshd_config /root/proxmox_automation_install/backups/etc/ssh/sshd_config_$(date +%Y%m%d-%H%M%S)
-  failed_when: false
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Migrate SSH access with a node-side rollback timer"
+  vars:
+    ssh_backup_root: /root/proxmox_automation_install/backups/etc/ssh
+    ssh_rollback_unit: proxmox-automation-ssh-rollback
+    ssh_probe_port: "{{ ssh_port_new if ssh_direct else ssh_current_port }}"
+    ssh_client: [timeout, "20", ssh]
+    ssh_probe_args:
+      - -F
+      - /dev/null
+      - -oBatchMode=yes
+      - -oConnectTimeout=8
+      - -oControlPath=none
+      - -oPreferredAuthentications=publickey
+      - -oIdentitiesOnly=yes
+      - -oIdentityAgent=none
+      - -oStrictHostKeyChecking=yes
+      - -oUpdateHostKeys=no
+      - -i
+      - "{{ ssh_private_path }}"
+      - -p
+      - "{{ ssh_target_port | string }}"
+      - -l
+      - root
+      - "{{ ssh_endpoint }}"
+      - >-
+        set -- $(printenv SSH_CONNECTION);
+        test "$4" = {{ ssh_probe_port | int }} &&
+        test "$(cat /etc/machine-id)" = {{ ansible_machine_id | quote }} &&
+        test "$(id -u)" = 0
+  block:
+    - name: Prove fresh key-only access before retiring a listener or disabling password login
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv: "{{ ssh_client + ssh_probe_args }}"
+      changed_when: false
+      when: not ssh_staging
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Backup current SSH authorized_keys"
-  shell: mkdir -p /root/proxmox_automation_install/backups{{ ssh_remote_public_key_path | regex_replace('/[^/]+$', '') }} && cp {{ ssh_remote_public_key_path }} /root/proxmox_automation_install/backups{{ ssh_remote_public_key_path }}_$(date +%Y%m%d-%H%M%S)
-  when: ssh_remote_public_key_path_stat.stat.exists
-  failed_when: false
+    - name: Restrict SSH backups to root
+      ansible.builtin.file:
+        path: "{{ ssh_backup_root }}"
+        state: directory
+        owner: root
+        mode: '0700'
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Append local public key to remote authorized_keys if not present"
-  lineinfile:
-    path: "{{ ssh_remote_public_key_path }}"
-    line: "{{ ssh_local_public_key_file_content }}"
-    create: yes
-    owner: "root"
-    group: "root"
-    mode: '0600'
-  register: is_local_public_key_file_content_added
-  when: ssh_local_public_key_file_content not in ssh_remote_public_key_file_content
+    - name: Allocate a separate backup for this run
+      ansible.builtin.tempfile:
+        path: "{{ ssh_backup_root }}"
+        state: directory
+        prefix: ssh-
+      register: ssh_backup
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Ensure SSH daemon configuration for using SSH keys instead of password"
-  lineinfile:
-    path: /etc/ssh/sshd_config
-    regexp: "{{ item.regexp }}"
-    line: "{{ item.line }}"
-    state: present
-    validate: /usr/sbin/sshd -t -f %s
-  register: is_config_modification_done
-  with_items:
-    - { regexp: '^#?PasswordAuthentication', line: 'PasswordAuthentication no' }
-    - { regexp: '^#?PubkeyAuthentication', line: 'PubkeyAuthentication yes' }
-    - { regexp: '^#?AuthorizedKeysFile', line: 'AuthorizedKeysFile {{ ssh_remote_public_key_path }}' }
+    - name: Verify the original configuration and both backups before preparing changes
+      ansible.builtin.shell: |
+        set -eu
+        systemctl is-active --quiet ssh.service
+        /usr/sbin/sshd -t
+        cp -pL /etc/ssh/sshd_config sshd_config
+        cp -pL "$KEYS" authorized_keys
+        cmp /etc/ssh/sshd_config sshd_config
+        cmp "$KEYS" authorized_keys
+        cp -p sshd_config candidate
+      args:
+        chdir: "{{ ssh_backup.path }}"
+      environment:
+        KEYS: "{{ ssh_remote_public_key_path }}"
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Restart SSH service"
-  service:
-    name: ssh
-    state: restarted
+    - name: Stage the new SSH listener alongside the original listener (including implicit port 22)
+      ansible.builtin.lineinfile:
+        path: "{{ ssh_backup.path }}/candidate"
+        regexp: '(?i)^[ \t]*Port[ \t=]+{{ ssh_current_port }}(?:[ \t]+.*)?$'
+        insertbefore: BOF
+        line: |-
+          Port {{ ssh_port_new }}
+          Port {{ ssh_current_port }} # proxmox-automation previous port
+        validate: /usr/sbin/sshd -t -f %s
+      when: ssh_switching and ssh_previous.rc == 1
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Find files ending with .id_rsa in the current working directory"
-  delegate_to: localhost
-  find:
-    paths: "{{ current_working_dir }}"
-    patterns: "*.id_rsa"
-    file_type: file
-  register: id_rsa_files
+    - name: Retire only the managed listener after logging in through the new port
+      ansible.builtin.lineinfile:
+        path: "{{ ssh_backup.path }}/candidate"
+        regexp: '^Port [0-9]+ # proxmox-automation previous port$'
+        state: absent
+        validate: /usr/sbin/sshd -t -f %s
+      when: not ssh_staging and ssh_previous.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Check if exactly one .id_rsa file is found"
-  set_fact:
-    rsa_file_name: "{{ id_rsa_files.files[0].path | basename}}"
-  when: id_rsa_files.matched == 1
+    # Global options must precede Include directives. Keep every existing login method during staging.
+    - name: Enable the key without overriding AuthorizedKeysFile for other users
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_backup.path }}/candidate"
+        insertbefore: BOF
+        marker: "# {mark} proxmox-automation public key"
+        block: "PubkeyAuthentication yes"
+        validate: /usr/sbin/sshd -t -f %s
+      when: "'pubkeyauthentication yes' not in ssh_effective.stdout_lines"
 
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Fail if not exactly one .id_rsa file is found"
-  fail:
-    msg: "Expected exactly one .id_rsa file, but found {{ id_rsa_files.matched }}."
-  when: id_rsa_files.matched != 1
+    - name: Disable password and keyboard-interactive login only on the proven route
+      ansible.builtin.blockinfile:
+        path: "{{ ssh_backup.path }}/candidate"
+        insertbefore: BOF
+        marker: "# {mark} proxmox-automation password login"
+        block: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+        validate: /usr/sbin/sshd -t -f %s
+      when: not ssh_staging
 
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Replace the `ssh_port` in the local inventory file"
-  delegate_to: localhost
-  replace:
-    path: "{{ ansible_inventory_sources[0] }}"
-    regexp: '(^{{ inventory_hostname }}.*ansible_host={{ ansible_host }}.*ansible_user={{ ansible_user }}.*ansible_port={{ ansible_port }})([ ]*#.*)?$'
-    replace: '# \g<1> # Commented by `ssh_port.yml`\n\g<1> ansible_private_key_file=./{{ rsa_file_name }} # Added by `ssh_port.yml`'
+    - name: Evaluate the candidate including connection-specific SSH rules
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -T, -f, "{{ ssh_backup.path }}/candidate", -C, "{{ ssh_test_context }}"]
+      register: ssh_candidate
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Touching checksum file on successful completion"
-  shell: "mkdir -p /root/proxmox_automation_install && rm -f /root/proxmox_automation_install/task_ssh_login_with_key_* && sleep 2 && touch /root/proxmox_automation_install/task_ssh_login_with_key_$(date +%Y%m%d-%H%M%S)_{{ ssh_local_public_key_file_sha1_checksum.stdout }}.checksum.tmp"
-  ignore_errors: true
-  changed_when: false
-  failed_when: false
-  when: is_local_public_key_file_content_added is not failed and is_config_modification_done is not failed
+    - name: Reject unexpected ports and authentication overrides before activation
+      vars:
+        expected_ports: >-
+          {{ [ssh_current_port | string, ssh_port_new | string] if ssh_switching
+             else [ssh_port_new | string] if not ssh_staging and ssh_previous.rc == 0 else ssh_ports }}
+      ansible.builtin.assert:
+        that:
+          - >-
+            ssh_candidate.stdout_lines | select('match', '^port ') | map('regex_replace', '^port ', '') | sort
+            == expected_ports | sort
+          - "'pubkeyauthentication yes' in ssh_candidate.stdout_lines"
+          - "ssh_staging or 'passwordauthentication no' in ssh_candidate.stdout_lines"
+          - "ssh_staging or 'kbdinteractiveauthentication no' in ssh_candidate.stdout_lines"
+        fail_msg: "Check Port, Include and Match directives. The candidate does not provide the expected SSH settings."
+        quiet: true
 
-- name: "{{ file_sno_type_prefix }} 011: {{ section_name }}, Execute `border_message.py` Python script on localhost to display the message"
-  delegate_to: localhost
-  shell: |
-    python3 includes/border_message.py "It is possible that the proxmox allows password based
-    authentication because \`/etc/ssh/sshd_config\` file may
-    contain \`Include /etc/ssh/sshd_config.d/*.conf\` and the
-    directory may contain a file \`50-cloud-init.conf\` which 
-    may contain the line \`PasswordAuthentication yes\` because
-    of which password based authentication will remain active.
-    
-    You can remove \`--ask-pass\` from the script calling 
-    command from here on." {{ terminal_width }}
-  register: message_output
-  changed_when: false
-  run_once: true
+    - name: Prepare independent recovery for connection loss and controller interruption
+      ansible.builtin.copy:
+        dest: "{{ ssh_backup.path }}/rollback.sh"
+        mode: '0700'
+        content: |
+          #!/bin/sh
+          set -eu
+          cd {{ ssh_backup.path | quote }}
+          exec 9>lock
+          flock 9
+          # A delayed Ansible task must never start an edit after the timer fired.
+          touch expired
+          test -f pending || exit 0
+          cp -p sshd_config /etc/ssh/sshd_config
+          /usr/sbin/sshd -t
+          systemctl reload-or-restart ssh.service
+          # Never replace the Proxmox symlink or overwrite concurrent changes to the shared key file.
+          keys={{ ssh_remote_public_key_path | quote }}
+          if test -f keys.after && cmp -s "$keys" keys.after; then
+            truncate --no-create --reference=authorized_keys -- "$keys"
+            cmp authorized_keys "$keys"
+          fi
+          mv pending rolled-back
 
-- name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Show the above message"
-  delegate_to: localhost
-  pause:
-    prompt: "{{ message_output.stdout }}\nPress a key to continue and restart script to continue further."
-  run_once: true
-  when: not is_proxmox_accessed_directly
+    - name: Arm automatic rollback on the node before any live edits
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - "--unit={{ ssh_rollback_unit }}"
+          - --on-active=5min
+          - --timer-property=AccuracySec=1s
+          - /bin/sh
+          - "{{ ssh_backup.path }}/rollback.sh"
 
-- name: "End Script"
-  meta: end_play
+    - name: Protect the live change until the controller proves access
+      block:
+        - name: Append only the selected key, validate the live configuration and reload SSH
+          ansible.builtin.shell: |
+            set -eu
+            exec 9>lock
+            flock 9
+            test ! -f expired
+            systemctl is-active --quiet {{ ssh_rollback_unit }}.timer
+            cmp sshd_config /etc/ssh/sshd_config
+            cmp authorized_keys "$KEYS"
+            touch pending
+            if test -n "$PUBLIC_KEY"; then
+              cp authorized_keys keys.after
+              printf '\n%s\n' "$PUBLIC_KEY" >> keys.after
+              printf '\n%s\n' "$PUBLIC_KEY" >> "$KEYS"
+              cmp keys.after "$KEYS"
+            fi
+            if ! cmp -s candidate sshd_config; then
+              cp -p candidate /etc/ssh/sshd_config
+              /usr/sbin/sshd -t
+              systemctl reload ssh.service
+            fi
+          args:
+            chdir: "{{ ssh_backup.path }}"
+          environment:
+            KEYS: "{{ ssh_remote_public_key_path }}"
+            PUBLIC_KEY: "{{ ssh_derived.stdout.split()[:2] | join(' ') if ssh_key_present.rc == 1 else '' }}"
+
+        - name: Confirm the internal SSH listener before asking for a forwarding change
+          ansible.builtin.wait_for:
+            host: "{{ ssh_connection[2] }}"
+            port: "{{ ssh_port_new }}"
+            search_regex: '^SSH-2[.]0-'
+            timeout: 15
+          when: ssh_switching and not ssh_direct
+
+        - name: Verify the new port against the previously trusted host identity
+          delegate_to: localhost
+          ansible.builtin.command:
+            argv: "{{ ssh_client + ['-o', 'HostKeyAlias=' + ssh_host_alias] + ssh_probe_args }}"
+          register: ssh_new_route
+          until: ssh_new_route.rc == 0
+          retries: 2
+          delay: 2
+          changed_when: false
+          when: ssh_direct and ssh_switching
+
+        - name: Carry existing trust to a previously unknown port without replacing any host keys
+          delegate_to: localhost
+          throttle: 1
+          ansible.builtin.lineinfile:
+            path: "{{ ssh_known_hosts }}"
+            line: "{{ ssh_target_alias }} {{ item.split()[1:3] | join(' ') }}"
+          loop: "{{ ssh_trust.results[0].stdout_lines | reject('match', '^[#@]') | list if ssh_direct and ssh_switching else [] }}"
+          when: ssh_trust.results[1].rc == 1
+          no_log: true
+
+        - name: Verify a fresh login on the exact endpoint and internal listener used for the next run
+          delegate_to: localhost
+          ansible.builtin.command:
+            argv: "{{ ssh_client + ssh_probe_args }}"
+          register: ssh_login
+          until: ssh_login.rc == 0
+          retries: 2
+          delay: 2
+          changed_when: false
+
+        - name: Commit only while the rollback window is still open
+          ansible.builtin.shell: |
+            set -eu
+            exec 9>lock
+            flock 9
+            systemctl is-active --quiet {{ ssh_rollback_unit }}.timer
+            cmp candidate /etc/ssh/sshd_config
+            mv pending verified
+          args:
+            chdir: "{{ ssh_backup.path }}"
+
+      rescue:
+        - name: Restore SSH immediately if the original session still works
+          ansible.builtin.command:
+            argv: [/bin/sh, "{{ ssh_backup.path }}/rollback.sh"]
+
+        - name: Stop the timer after successful restoration
+          ansible.builtin.systemd_service:
+            name: "{{ ssh_rollback_unit }}.timer"
+            state: stopped
+
+        - name: Report the failed access check and recovery location
+          ansible.builtin.fail:
+            msg: "SSH migration failed during '{{ ansible_failed_task.name }}'. Original settings restored. Backup at {{ ssh_backup.path }}."
+
+    - name: Disarm the verified transaction
+      ansible.builtin.systemd_service:
+        name: "{{ ssh_rollback_unit }}.timer"
+        state: stopped
+
+    # Inventory changes only occur in staging, while the original login and port remain usable.
+    - name: Update only the verified host's unchanged inventory row
+      delegate_to: localhost
+      throttle: 1
+      ansible.builtin.replace:
+        path: "{{ ssh_inventory_path }}"
+        regexp: "^{{ ssh_inventory.before | regex_escape }}$"
+        replace: "{{ ssh_inventory.after }}"
+      register: ssh_inventory_edit
+      failed_when: not ssh_inventory_edit.changed
+      no_log: true
+      when: ssh_inventory.before != ssh_inventory.after
+
+    - name: Explain how to complete the migration
+      ansible.builtin.debug:
+        msg: >-
+          {% if ssh_switching and not ssh_direct %}
+          Both SSH ports remain enabled. Forward external port {{ ssh_inventory_port }} to internal
+          port {{ ssh_port_new }} and rerun without --ask-pass. Keep the existing session open
+          until the new route works. The external inventory port stays unchanged.
+          {% elif ssh_staging %}
+          Key login verified on port {{ ssh_target_port }}. Rerun without --ask-pass to retire old access.
+          {% else %}
+          Key-only SSH login verified on port {{ ssh_target_port }}. Rerun without --ask-pass to continue setup.
+          {% endif %}
+          Backup at {{ ssh_backup.path }}.
+
+    - name: Close the old multiplexed connection before the next run
+      ansible.builtin.meta: reset_connection
+
+    - name: Start the next run with a fresh inventory and connection
+      ansible.builtin.meta: end_host

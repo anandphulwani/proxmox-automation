@@ -35,20 +35,16 @@ cp /home/user/.ssh/id_rsa.pub ./<<EMAIL ADDRESS GOES HERE>>.id_rsa.pub
 cp /home/user/.ssh/id_rsa ./<<EMAIL ADDRESS GOES HERE>>.id_rsa
 ```
 
-### Step 5: Remove old SSH keys of all the servers if any.
-```bash
-sudo ssh-keygen -f "/root/.ssh/known_hosts" -R "<<Host-IPAddr>>"
-```
-**Example Placeholders to Replace:**
-- `<<Host-IPAddr>>` : Replace with the IP address of Host/Server.
+### Step 5: Confirm the host fingerprint
+Obtain the server's SSH host key fingerprint from the Proxmox console or another trusted
+source. If an existing host key has changed, verify the change before updating your saved key.
 
-### Step 6: Add new SSH key for all the servers
+### Step 6: Check the current connection for each server
+Use the same address and current external port that you will put in the inventory.
 ```bash
-sudo ssh root@<<Host-IPAddr>>
+sudo ssh -p <<Host01-DefaultSSHPort>> root@<<Host01-IPAddr>>
 ```
-Please type 'yes' and '↵' to accept the key and then `Ctrl+C` to exit.
-**Example Placeholders to Replace:**
-- `<<Host-IPAddr>>` : Replace with the IP address of Host/Server.
+For a new host, accept the key only if the fingerprint matches. Keep the session open during setup.
 
 
 # How To Run
@@ -93,9 +89,25 @@ clear && sudo python playbook_runner.py
 clear && TERMINAL_WIDTH=$(tput cols) && sudo ansible-playbook -e "terminal_width=${TERMINAL_WIDTH}" -i inventory.yml playbook.yml --ask-pass
 ```
 
-After `ssh_login_with_key.yml` is executed and the script ends gracefully, 
-remove the `--ask-pass` parameter to make the command look like below
-and use it to restart the script thereon.
+**Completing the SSH migration**
+
+Start with the working external port in `inventory.yml` and keep an existing SSH session open.
+Use the matching `.id_rsa` and `.id_rsa.pub` files from Step 4. The controller must be able to
+use the private key without a prompt. For direct access by DNS name, pass
+`-e is_proxmox_accessed_directly=yes` to `ansible-playbook`.
+
+1. The playbook stages the key and any new port while preserving existing access. After a
+   fresh key login succeeds, it updates the inventory and stops for that host.
+2. If you use port forwarding, keep the external port unchanged. When prompted, point it at
+   the new internal port. If you cannot connect, point it back to the original port.
+3. Rerun without `--ask-pass` using the command below. The playbook verifies the new route
+   before disabling password and keyboard-interactive login and retiring the old managed port.
+   After the confirmation, run the same command again to continue setup.
+
+If verification fails, the playbook attempts to restore the previous SSH configuration.
+A five-minute timer on the node handles loss of the controller connection during the change.
+Backups are under `/root/proxmox_automation_install/backups/etc/ssh/`.
+
 ```bash
 clear && TERMINAL_WIDTH=$(tput cols) && sudo ansible-playbook -e "terminal_width=${TERMINAL_WIDTH}" -i inventory.yml playbook.yml
 ```

@@ -86,5 +86,38 @@ A missing patch number is treated as zero. Rerun after upgrading to pick up
 the new version.
 
 Only files that use the lookup follow these rules. Unchanged base files
-still run as before. Review them before using a new major release, especially
-`tasks/post_install_script.yml`, which removes the downloaded script's version check.
+still run as before. Review them before using a new major release.
+
+## Post-install script
+
+The post-install task uses the [community script](https://raw.githubusercontent.com/community-scripts/ProxmoxVE/refs/heads/main/tools/pve/post-pve-install.sh)
+at a [reviewed revision](https://raw.githubusercontent.com/community-scripts/ProxmoxVE/de45b545f7095e2baa0cbefc37c04c5d170cf59e/tools/pve/post-pve-install.sh).
+It supports Proxmox VE 8.0–8.9 on Debian Bookworm and 9.0–9.3 on Trixie.
+These limits apply to this step alone. The playbook checks the release
+before downloading, verifies SHA-256 and leaves the script's version check intact.
+Older vaults can drop `precalculated_post_pve_install_sh_sha1_checksum`.
+
+The task keeps existing completion markers. On VE 9, migrate legacy Proxmox
+APT entries to deb822 first. If there are no `.sources` files, review and
+migrate active legacy entries and move remaining `.list` files out of
+`/etc/apt/sources.list.d/` to prevent the upstream migration from removing them.
+If an existing `pve-no-subscription` stanza uses `Enabled: no`, enable it
+for Trixie before running the task. Upstream can re-enable a commented
+stanza but treats an uncommented `Components` field as active.
+
+The task selects the no-subscription repository and leaves Corosync alone.
+It disables HA only on standalone nodes. It refreshes package indexes for the
+UI package reinstalls and declines the script's upgrade and reboot prompts.
+The optional telemetry helper is skipped.
+
+Before writing a completion marker, Ansible checks the script's output against
+`post_install_required_lines` in `tasks_conditions/post_install_script.yml`.
+Each step needs one matching confirmation after terminal formatting is removed.
+On VE 9 the deb822 dialog confirms existing sources, and the script may report
+that it kept or skipped an existing repository. A missing confirmation stops
+the run and prints the expected and observed messages.
+
+When updating the script, review its release checks, menus, messages and commands.
+Update the commit URL and SHA-256 together in `tasks/post_install_script.yml`
+and the supported releases in `tasks_conditions/post_install_script.yml`.
+Test the repository and HA choices on disposable hosts before deployment.

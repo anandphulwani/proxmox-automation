@@ -1,140 +1,168 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`Post Install`"
-    required_lines:
-      - " ✓ Corrected Proxmox VE Sources"
-      - " ✓ Disabled 'pve-enterprise' repository"
-      - " ✓ Enabled 'pve-no-subscription' repository"
-      - " ✓ Corrected 'ceph package repositories'"
-      - " ✓ Added 'pvetest' repository"
-      - "^( ✓ Disabled high availability| ✗ Selected no to Enabling high availability)$"
-      - " ✗ Selected no to Updating Proxmox VE"
-      - " ✗ Selected no to Rebooting Proxmox VE (Reboot recommended)"
-      - " ✓ Completed Post Install Routines"
-    post_pve_install_sh_file_check: null
-    post_pve_install_sh_sha1_checksum: null
-    post_pve_install_execution_result: null
-    post_pve_install_execution_result_cleaned: null
-    post_pve_install_execution_result_extracted_lines: null
-    post_pve_install_execution_failed: false
-  changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Remove older `/root/proxmox_automation_install/task_post_install_script_*.run.tmp` files if exists"
-  shell: "rm -rf /root/proxmox_automation_install/task_post_install_script_*.run.tmp"
-  changed_when: false
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Apply the reviewed community script"
+  when: not ansible_check_mode
+  block:
+    - name: "Create a private working directory"
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: pve-post-install-
+      register: post_install_work
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Remove older `/tmp/post-pve-install.sh` file if exists"
-  file:
-    path: /tmp/post-pve-install.sh
-    state: absent
+    # Review the version bounds and dialog choices together with each new revision.
+    - name: "Download and verify the pinned post-pve-install.sh"
+      ansible.builtin.get_url:
+        url: https://raw.githubusercontent.com/community-scripts/ProxmoxVE/de45b545f7095e2baa0cbefc37c04c5d170cf59e/tools/pve/post-pve-install.sh
+        checksum: sha256:c47f77a88e5a533d3cc3e1b808977ae5ac9d9145c710ae960395be082a0cded0
+        dest: "{{ post_install_work.path }}/post-pve-install.sh"
+        mode: '0600'
+        timeout: 30
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Run wget to get the details of the file from the link of `post-pve-install.sh` file"
-  shell: wget -4 -qLO /tmp/post-pve-install.sh https://github.com/tteck/Proxmox/raw/main/misc/post-pve-install.sh
-  changed_when: false
+    - name: "Run the unmodified script with noninteractive menu choices"
+      ansible.builtin.command:
+        chdir: "{{ post_install_work.path }}"
+        argv: [/usr/bin/timeout, --kill-after=30s, 600s, /bin/bash, -s]
+        stdin: |
+          set -euo pipefail
+          # Keep diagnostics visible when upstream redirects a command's output.
+          exec 4>&2
+          fail() { printf '%s\n' "$*" >&4; exit 1; }
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check if the `/tmp/post-pve-install.sh` is downloaded and exists"
-  stat:
-    path: /tmp/post-pve-install.sh
-  register: post_pve_install_sh_file_check
+          # The only curl call sources a separate, unpinned telemetry helper.
+          curl() { :; }
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Fail if the `/tmp/post-pve-install.sh` file doesn't exist"
-  fail:
-    msg: "The file `/tmp/post-pve-install.sh` to be downloaded, does not exist."
-  when: not post_pve_install_sh_file_check.stat.exists
+          # whiptail returns the selected tag on stderr. Match the offered tags,
+          # since the same title can mean add, disable, keep or re-enable.
+          whiptail() {
+            local title='' kind='' question='' tags='' answer=''
+            while (( $# )); do
+              case "$1" in
+                --title) title=$2; shift ;;
+                --msgbox) kind=message ;;
+                --menu)
+                  kind=menu
+                  question=$2
+                  shift 5  # option, question, height, width, menu height
+                  while (( $# >= 2 )) && [[ "$1" != --* ]]; do
+                    tags="$tags/$1"
+                    shift 2
+                  done
+                  break ;;
+              esac
+              shift
+            done
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Create SHA1 checksum of the local file"
-  shell: "sha1sum '/tmp/post-pve-install.sh' | awk '{print $1}'"
-  register: post_pve_install_sh_sha1_checksum
-  changed_when: false
+            case "$kind/$title$tags" in
+              'message/Deb822 sources detected')
+                # This branch reports existing sources only through the dialog title.
+                printf '%s\n' "$title"
+                return 0 ;;
+              'message/Support Subscriptions'|'message/Post-Install Reminder')
+                return 0 ;;
+              'menu/SOURCES/yes/no'|'menu/PVE-ENTERPRISE/yes/no'|'menu/PVE-NO-SUBSCRIPTION/yes/no'|\
+              'menu/PVETEST/yes/no'|'menu/SUBSCRIPTION NAG/yes/no')
+                answer=yes ;;
+              'menu/PVE-ENTERPRISE/keep/disable/delete'|'menu/CEPH-ENTERPRISE/keep/disable/delete')
+                answer=disable ;;
+              'menu/PVE-ENTERPRISE/no/yes') answer=no ;;
+              'menu/PVE-NO-SUBSCRIPTION/keep/disable/delete') answer=keep ;;
+              'menu/PVE-NO-SUBSCRIPTION/enable/keep/delete') answer=enable ;;
+              'menu/CEPH PACKAGE REPOSITORIES/yes/no')
+                # VE 8 writes disabled examples. VE 9 would add an active Ceph repository.
+                if [[ "$PVE_MAJOR" == 8 ]]; then answer=yes; else answer=no; fi ;;
+              'menu/HIGH AVAILABILITY/yes/no')
+                case "$question" in
+                  'Enable high availability?') answer=no ;;
+                  *'Disable high availability?')
+                    if [[ "$CLUSTERED" == yes ]] || systemctl is-active --quiet corosync; then
+                      answer=no
+                    else
+                      answer=yes
+                    fi ;;
+                  *) fail "Unexpected HA question: $question" ;;
+                esac ;;
+              'menu/COROSYNC/yes/no'|'menu/UPDATE/yes/no') answer=no ;;
+              'menu/REBOOT/yes/no') answer=no; touch reboot-declined ;;
+              *) fail "Unexpected post-install dialog: $kind/$title$tags" ;;
+            esac
+            printf '%s' "$answer" >&2
+          }
 
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Fail if SHA1 checksum does not match the expected value"
-  fail:
-    msg: "SHA1 checksum of `/tmp/post-pve-install.sh` does not match the expected value."
-  when: post_pve_install_sh_sha1_checksum.stdout != precalculated_post_pve_install_sh_sha1_checksum
+          # Upstream suppresses reinstall failures. Check APT's effective sources
+          # first, refresh the new indexes once and propagate any package error.
+          apt() {
+            case "$*" in
+              '--reinstall install proxmox-widget-toolkit'|'--reinstall install pve-yew-mobile-gui') ;;
+              *) fail "Unexpected post-install apt operation: $*" ;;
+            esac
+            if [[ "$3" == proxmox-widget-toolkit ]]; then
+              local targets
+              targets=$(apt-get indextargets --no-release-info --format '$(URI)') || fail "Cannot read APT sources"
+              grep -Fq "/debian/pve/dists/$DEBIAN_RELEASE/pve-no-subscription/binary-" <<<"$targets" ||
+                fail "Missing active pve-no-subscription repository for $DEBIAN_RELEASE"
+              if grep -Fq '://enterprise.proxmox.com/' <<<"$targets"; then
+                fail "An enterprise repository is still enabled"
+              fi
+              apt-get -q update >&4 2>&1 || fail "Failed to refresh APT indexes"
+            fi
+            apt-get -y --no-remove "$@" >&4 2>&1 || fail "Failed to reinstall $3"
+          }
 
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Remove the 'if ... fi' block from the remote script, which check version of proxmox and allows upto 8.0.2 and doesn't allow after that."
-  shell: perl -0777 -pe 's/^\s*if\s+! pveversion \| grep -Eq "pve-manager.*"; then\n(?:.*\n)*?^\s*fi\n//m' /tmp/post-pve-install.sh > /tmp/script_cleaned.sh && mv /tmp/script_cleaned.sh /tmp/post-pve-install.sh
-  args:
-    executable: /bin/bash
+          source ./post-pve-install.sh <<< y
+          [[ -f reboot-declined ]] || fail "Post-install did not reach the final reboot choice"
+          [[ -x /usr/local/bin/pve-remove-nag.sh && -s /etc/apt/apt.conf.d/no-nag-script ]] ||
+            fail "Post-install did not install the subscription notification hook"
+          printf 'Proxmox VE %s\n' "$INSTALLED_VERSION" > completed
+      environment:
+        CLUSTERED: "{{ post_install_corosync.stdout }}"
+        DEBIAN_RELEASE: "{{ ansible_facts.distribution_release }}"
+        DEBIAN_FRONTEND: noninteractive
+        INSTALLED_VERSION: "{{ proxmox_version }}"
+      register: post_install_result
 
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Correct the 'Nagging' subscription alert."
-  shell: sed -i 's|sed -i '\''/.*data\\.status.*{/{s/\\!//;s/active/NoMoreNagging/}'\''|perl -0777 -i -pe '\''s/(\\.data\\.status\\..*\\s*)(\\!==)(\\s*'\''\\'\'''\'')(active)('\''\\'\'''\''.*\\s*\\)\\s*\\{\\s*?Ext\\.Msg\\.show\\(\\s*{\\s*.*No valid subscription.*\\),)/\\1==\\3NoMoreNagging\\5/g'\''|g' /tmp/post-pve-install.sh
-  args:
-    executable: /bin/bash
+    - name: "Extract post-install confirmations without terminal formatting"
+      ansible.builtin.set_fact:
+        post_install_status_lines: >-
+          {{ post_install_result.stdout_lines
+             | map('regex_replace', '\x1b\[[0-9;?]*[A-Za-z]', '')
+             | map('trim')
+             | select('match', '^(?:[✓✗] |Deb822 sources detected$)') | list }}
 
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Run post install expect script"
-  shell: |
-    expect -c '
-      set timeout 90;
-      spawn bash /tmp/post-pve-install.sh;
-      expect "Start the Proxmox VE Post Install Script (y/n)?" { send "y\r" }
-      expect "Correct Proxmox VE sources?" { send "yes\r" }
-      expect "Disable '\''pve-enterprise'\'' repository?" { send "yes\r" }
-      expect "Enable '\''pve-no-subscription'\'' repository?" { send "yes\r" }
-      expect "Correct '\''ceph package sources?" { send "yes\r" }
-      expect "Add (Disabled) '\''pvetest'\'' repository?" { send "yes\r" }
-      # Handling the optional prompt `Disable subscription nag` with a custom timeout
-      expect {
-        "Disable subscription nag?" { send "yes\r" }
-        timeout { }
-      }
-      # Handling the optional prompt `Support Subscriptions` with a custom timeout
-      expect {
-        "Support Subscriptions" { send "\r" }
-        timeout { }
-      }
-      # Handling the optional prompt `Enable high availability?` with a custom timeout
-      expect -timeout 120 {
-        "Enable high availability?" { send "no\r" }
-        timeout { }
-      }
-      expect -timeout 90 "Disable high availability?" { send "yes\r" }
-      expect -timeout 90 "Update Proxmox VE now?" { send "no\r" }
-      expect "Reboot Proxmox VE now? (recommended)" { send "no\r" }
-      expect eof'
-  register: post_pve_install_execution_result
+    - name: "Verify every required post-install confirmation before recording success"
+      ansible.builtin.assert:
+        that:
+          - item.value | intersect(post_install_status_lines) | length > 0
+        fail_msg: |-
+          Missing post-install confirmation for {{ item.key }} on Proxmox VE {{ proxmox_version }}.
+          Expected one of {{ item.value | join(' or ') }}.
+          Observed confirmations:
+          {{ post_install_status_lines | join('\n') }}
+        quiet: true
+      loop: "{{ post_install_required_lines | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
 
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Clean up the output by removing unreadable characters"
-  set_fact:
-    post_pve_install_execution_result_cleaned: "{{ post_pve_install_execution_result.stdout | 
-                      regex_replace('[\u0000-\u0009,\u000B,\u000C,\u000E-\u001F]', '') | 
-                      regex_replace('\\(B|\\[[KmH]|\\[\\?{0,1}(?:\\d{1,4};){0,3}\\d{1,4}\\w', '') | 
-                      regex_replace('\\s{10,100}', '          ')
-                      }}"
+    - name: "Ensure the run directory exists"
+      ansible.builtin.file:
+        path: "{{ post_install_state_dir }}"
+        state: directory
 
-- name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Extract specific lines containing `✓` or `✗` from `post_pve_install_execution_result_cleaned` using regex"
-  set_fact:
-    post_pve_install_execution_result_extracted_lines: "{{ post_pve_install_execution_result_cleaned | regex_findall('.[✓✗].*?(?=\\Z|\\r|\\n|\\s{3})') }}"
+    - name: "Record successful completion"
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ post_install_work.path }}/completed"
+        dest: "{{ post_install_state_dir }}/task_post_install_script_{{ now(fmt='%Y%m%d-%H%M%S') }}.run.tmp"
+        mode: '0600'
 
-- name: "{{ file_sno_type_prefix }} 013: {{ section_name }}, Fail if any required line is missing"
-  fail:
-    msg: "The following line was not found in the extracted lines: {{ item }}"
-  when: >
-    (item not in post_pve_install_execution_result_extracted_lines) and
-    (item is search('^\\^') | ternary(post_pve_install_execution_result_extracted_lines | select('match', item) | list | length == 0, true, false))
-  loop: "{{ required_lines }}"
-  register: post_pve_install_execution_failed_output
-  ignore_errors: true
-
-- name: "{{ file_sno_type_prefix }} 014: {{ section_name }}, Set `post_pve_install_execution_failed` flag to true, if `post_pve_install_execution_failed_output` is failed"
-  set_fact:
-    post_pve_install_execution_failed: true
-  when: post_pve_install_execution_failed_output is failed
-
-- name: "{{ file_sno_type_prefix }} 015: {{ section_name }}, Show `post_pve_install_execution_result_cleaned` if `post_pve_install_execution_failed` is true"
-  fail:
-    msg: "post_pve_install_execution_result_cleaned: {{ post_pve_install_execution_result_cleaned }}"
-  when: post_pve_install_execution_failed
-
-- name: "{{ file_sno_type_prefix }} 016: {{ section_name }}, Fail if `subscription nag` line is present and it doesn't contain `✓ Disabled` with it"
-  fail:
-    msg: "`subscription nag` line is present and it doesn't contain `✓ Disabled` with it."
-  when: >
-    (post_pve_install_execution_result_extracted_lines | select('search', 'subscription nag') | list | length > 0) and
-    (' ✓ Disabled subscription nag (Delete browser cache)' not in post_pve_install_execution_result_extracted_lines)
-
-- name: "{{ file_sno_type_prefix }} 017: {{ section_name }}, Touching run file on successful completion"
-  shell: "mkdir -p /root/proxmox_automation_install && rm -f /root/proxmox_automation_install/task_post_install_script_* && sleep 2 && touch /root/proxmox_automation_install/task_post_install_script_$(date +%Y%m%d-%H%M%S).run.tmp"
-  ignore_errors: true
-  changed_when: false
+  always:
+    - name: "Remove the private working directory"
+      ansible.builtin.file:
+        path: "{{ post_install_work.path }}"
+        state: absent
+      when: post_install_work.path is defined
+      changed_when: false

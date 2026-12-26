@@ -1,96 +1,125 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task_Condition:"
     section_name: "`Post Install`"
-    latest_datetime_task: null
-    required_packages:
-      - wget
-      - expect
-    package_check_results: null
-    missing_packages: []
-  changed_when: false
+    post_install_state_dir: /root/proxmox_automation_install
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Check if `precalculated_post_pve_install_sh_sha1_checksum` is defined and not empty"
-  fail:
-    msg: "The variable 'precalculated_post_pve_install_sh_sha1_checksum' is not defined or is empty."
-  when: precalculated_post_pve_install_sh_sha1_checksum is not defined or precalculated_post_pve_install_sh_sha1_checksum == '' or precalculated_post_pve_install_sh_sha1_checksum is none
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Check the run directory"
+  ansible.builtin.stat:
+    path: "{{ post_install_state_dir }}"
+  register: post_install_state
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Check if `precalculated_post_pve_install_sh_sha1_checksum` length is 40"
-  fail:
-    msg: "The variable 'precalculated_post_pve_install_sh_sha1_checksum' value: '{{ precalculated_post_pve_install_sh_sha1_checksum }}' is not a valid value."
-  when: precalculated_post_pve_install_sh_sha1_checksum | length != 40
+- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Find successful runs, including older installations"
+  ansible.builtin.find:
+    paths: "{{ post_install_state_dir }}"
+    file_type: file
+    use_regex: true
+    patterns:
+      - '^task_post_install_script_[0-9]{8}-[0-9]{6}\.run\.tmp$'
+  register: post_install_markers
+  failed_when: post_install_markers is failed or post_install_markers.skipped_paths | default({}) | length > 0
+  when: post_install_state.stat.exists
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Get the latest run file if exits"
-  shell: ls -1r /root/proxmox_automation_install/task_post_install_script_*.run.tmp | head -n 1 | grep -oP "[^_]_\K[0-9]{8}-[0-9]{6}"
-  register: latest_datetime_task
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Run once unless explicitly forced"
+  ansible.builtin.set_fact:
+    is_condition_post_install_script: "{{ post_install_markers.matched | default(0) | int == 0 }}"
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Filter out already installed packages"
-  set_fact:
-    required_packages: "{{ required_packages | difference(already_installed_packages) }}"
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check the host before downloading the script"
+  when: is_condition_post_install_script | bool
+  block:
+    # Keep these bounds in sync with main() in the pinned community script.
+    - name: "Check the supported Proxmox VE and Debian release pair"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (proxmox_version is match('^8[.][0-9][.][0-9]+$') and ansible_facts.distribution_release == 'bookworm') or
+            (proxmox_version is match('^9[.][0-3][.][0-9]+$') and ansible_facts.distribution_release == 'trixie')
+        fail_msg: >-
+          Post-install does not support Proxmox VE {{ proxmox_version }} on {{ ansible_facts.distribution_release }}.
+          The reviewed script supports 8.0–8.9 on Bookworm and 9.0–9.3 on Trixie.
+          Review the upstream script before extending these ranges.
+        quiet: true
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Check if required packages are installed"
-  command: "dpkg-query -W -f='${Package} ${Status}\n' {{ required_packages | join(' ') }}"
-  register: package_check_results
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-  when: 
-    - latest_datetime_task.rc != 0
-    - required_packages is defined and required_packages | length > 0
+    - name: "Check for an existing Proxmox cluster before answering the HA menu"
+      ansible.builtin.shell: |
+        if [ -e /etc/pve/corosync.conf ] || systemctl is-active --quiet corosync; then
+          echo yes
+        else
+          echo no
+        fi
+      register: post_install_corosync
+      changed_when: false
+      check_mode: false
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Collect missing packages from stdout"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.0] }}"
-  loop: "{{ package_check_results.stdout_lines | map('split', ' ') | map('list') | list }}"
-  when: 
-    - latest_datetime_task.rc != 0
-    - required_packages is defined and required_packages | length > 0
-    - "item[1] != 'install' or item[2] != 'ok' or item[3] != 'installed'"
+    # Require one exact confirmation per step. VE 9 can keep existing repositories.
+    - name: "Select required post-install output lines for Proxmox VE {{ proxmox_version }}"
+      ansible.builtin.set_fact:
+        post_install_required_lines: "{{ (ve8 if proxmox_version_major | int == 8 else ve9) | combine(common) }}"
+      vars:
+        ve8:
+          Debian sources: ["✓ Corrected Proxmox VE Sources"]
+          Enterprise repository: ["✓ Disabled 'pve-enterprise' repository"]
+          No-subscription repository: ["✓ Enabled 'pve-no-subscription' repository"]
+          Ceph repositories: ["✓ Corrected 'ceph package repositories'"]
+          Test repository: ["✓ Added 'pvetest' repository"]
+        ve9:
+          Debian sources:
+            - "✓ Corrected Proxmox VE 9 (Trixie) Sources"
+            - "Deb822 sources detected"
+          Enterprise repository:
+            - "✓ Disabled 'pve-enterprise' repository"
+            - "✗ Selected no to Adding 'pve-enterprise' repository"
+          No-subscription repository:
+            - "✓ Added 'pve-no-subscription' repository"
+            - "✓ Enabled 'pve-no-subscription' repository"
+            - "✓ Kept 'pve-no-subscription' repository"
+          Ceph repositories:
+            - "✓ Disabled all Ceph Enterprise repositories"
+            - "✓ 'ceph' package repository (no-subscription) already exists (skipped)"
+          Test repository:
+            - "✓ Added 'pve-test' repository"
+            - "✓ 'pve-test' repository already exists (skipped)"
+        common:
+          Subscription nag: ["✓ Disabled subscription nag (Delete browser cache)"]
+          High availability:
+            - "✗ Selected no to Enabling high availability"
+            - "{{ '✗ Selected no to Disabling high availability' if post_install_corosync.stdout == 'yes' else '✓ Disabled high availability' }}"
+          Update: ["✗ Selected no to Updating Proxmox VE"]
+          Reboot: ["✗ Selected no to Rebooting Proxmox VE (Reboot recommended)"]
+          Completion: ["✓ Completed Post Install Routines"]
 
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Collect missing packages from stderr"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.split(' ')[-1]] }}"
-  loop: "{{ package_check_results.stderr_lines }}"
-  when: 
-    - latest_datetime_task.rc != 0
-    - required_packages is defined and required_packages | length > 0
-    - "'no packages found matching' in item"
+    # Without a .sources file, upstream's migration removes every .list file.
+    - name: "Check the Proxmox VE 9 repository layout before changing APT sources"
+      ansible.builtin.shell: |
+        set -eu
+        shopt -s nullglob
+        modern=(/etc/apt/sources.list.d/*.sources)
+        legacy=(/etc/apt/sources.list.d/*.list)
+        if [[ ! -v modern[0] && -v legacy[0] ]]; then
+          echo "Review and migrate the .list files to deb822 .sources before running post-install." >&2
+          exit 1
+        fi
+        # With deb822 present, upstream leaves unrelated third-party lists alone.
+        legacy_entry='^[[:space:]]*deb(-src)?[[:space:]]'
+        if [[ -v modern[0] ]]; then legacy_entry+='.*proxmox\.com/'; fi
+        for file in /etc/apt/sources.list "${legacy[@]}"; do
+          [[ -f "$file" ]] || continue
+          if grep -Eq "$legacy_entry" "$file"; then
+            echo "Migrate active legacy entries in $file to deb822 .sources before running post-install." >&2
+            exit 1
+          fi
+        done
 
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Add already installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + (required_packages | difference(missing_packages))) | unique }}"
-  when: 
-    - required_packages is defined and required_packages | length > 0
-
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Update and upgrade the system even if it fails half way, so as to install packages below"
-  apt:
-    update_cache: yes
-  changed_when: false
-  failed_when: false
-  when: 
-    - latest_datetime_task.rc != 0
-    - missing_packages is defined and missing_packages | length > 0
-
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Install missing required packages"
-  apt:
-    name: "{{ missing_packages }}"
-    state: present
-  when: 
-    - latest_datetime_task.rc != 0
-    - missing_packages is defined and missing_packages | length > 0
-
-# For when the `missing_packages` are installed
-- name: "{{ file_sno_type_prefix }} 011: {{ section_name }}, Add new installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + missing_packages) | unique }}"
-  when: 
-    - latest_datetime_task.rc != 0
-    - missing_packages is defined and missing_packages | length > 0
-
-- name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Set `is_condition_post_install_script` based on conditions"
-  set_fact:
-    is_condition_post_install_script: true
-  when: latest_datetime_task.rc != 0
+        # Upstream sees an uncommented Components field as active even with Enabled: no.
+        if [[ -v modern[0] ]] && grep -Eq '^[[:space:]]*Components:.*pve-no-subscription' "${modern[@]}"; then
+          targets=$(apt-get indextargets --no-release-info --format '$(URI)')
+          if ! grep -Fq '/debian/pve/dists/trixie/pve-no-subscription/binary-' <<<"$targets"; then
+            echo "Enable the existing pve-no-subscription entry for trixie in the .sources files before retrying." >&2
+            exit 1
+          fi
+        fi
+      args:
+        executable: /bin/bash
+      when: proxmox_version_major | int == 9
+      changed_when: false
+      check_mode: false

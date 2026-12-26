@@ -1,126 +1,219 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`Hostname`"
-    old_hostname_from_hostname_command: null
-    old_hostname_from_hosts_file: null
-    current_hostname_result: null
-    current_hostname: null
-  changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Backup current `/etc/hostname`"
-  shell: mkdir -p /root/proxmox_automation_install/backups/etc/ && cp /etc/hostname /root/proxmox_automation_install/backups/etc/hostname_$(date +%Y%m%d-%H%M%S)
-  failed_when: false
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Protect the original node before renaming"
+  when: is_condition_hostname and not ansible_check_mode
+  vars:
+    hostname_node_member: "etc/pve/nodes/{{ hostname_previous }}"
+    hostname_pending_path: "{{ hostname_backup_root }}/pending"
+    hostname_resolution_check: |
+      import ipaddress
+      import json
+      import socket
+      import sys
+      resolved = {str(ipaddress.ip_address(row[4][0])) for row in socket.getaddrinfo(sys.argv[1], None)}
+      if not resolved or not resolved.issubset(json.loads(sys.argv[2])):
+          sys.exit('The new hostname does not resolve exclusively to the verified local IP addresses')
+  block:
+    - name: Restrict access to node backups containing private keys
+      ansible.builtin.file:
+        path: "{{ hostname_backup_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Backup current `/etc/hosts`"
-  shell: mkdir -p /root/proxmox_automation_install/backups/etc/ && cp /etc/hosts /root/proxmox_automation_install/backups/etc/hosts_$(date +%Y%m%d-%H%M%S)
-  failed_when: false
+    - name: Allocate a unique backup directory
+      ansible.builtin.tempfile:
+        path: "{{ hostname_backup_root }}"
+        state: directory
+        prefix: "{{ hostname_previous }}-to-{{ hostname }}-"
+      register: hostname_backup
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Get the machine old hostname"
-  command: hostname
-  register: old_hostname_from_hostname_command
-  changed_when: false
-  failed_when: false
+    - name: Archive the node directory and all system files that can change
+      ansible.builtin.command:
+        chdir: "{{ hostname_backup.path }}"
+        argv: "{{ ['tar', '--create', '--gzip', '--file=before.tar.gz', '--directory=/', '--'] + hostname_plan.files + [hostname_node_member] }}"
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Update `/etc/hostname`"
-  copy:
-    content: "{{ hostname }}\n"
-    dest: /etc/hostname
+    - name: Check the entire compressed archive for corruption
+      ansible.builtin.command:
+        chdir: "{{ hostname_backup.path }}"
+        argv: [gzip, --test, before.tar.gz]
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Get the current hostname from `/etc/hosts`"
-  command:
-    cmd: awk '/127.0.1.1/ {print $2}' /etc/hosts
-  register: old_hostname_from_hosts_file
-  changed_when: false
-  failed_when: false
+    # tar --compare only checks entries present in the archive. Check for omissions separately.
+    - name: List the archived system files and node tree
+      ansible.builtin.command:
+        chdir: "{{ hostname_backup.path }}"
+        argv: [tar, --list, --gzip, --file=before.tar.gz, --quoting-style=literal]
+      register: hostname_archived
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Replace old hostname from hostname command with new hostname in `/etc/hosts`"
-  replace:
-    path: /etc/hosts
-    regexp: " {{ old_hostname_from_hostname_command.stdout }}$"
-    replace: " {{ hostname }}"
+    - name: Require an exact match to the preflight file list
+      ansible.builtin.assert:
+        that:
+          - >-
+            hostname_archived.stdout_lines | map('regex_replace', '/$', '') | sort(case_sensitive=true)
+            == (hostname_plan.files + hostname_plan.node_paths) | sort(case_sensitive=true)
+        fail_msg: "The backup does not match the original node tree. No hostname files have been changed."
+        quiet: true
 
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Replace old hostname from hosts file with new hostname in `/etc/hosts`"
-  replace:
-    path: /etc/hosts
-    regexp: " {{ old_hostname_from_hosts_file.stdout }}$"
-    replace: " {{ hostname }}"
+    - name: Require every expected path in the archive and compare its contents to the originals
+      ansible.builtin.command:
+        chdir: "{{ hostname_backup.path }}"
+        argv: "{{ ['tar', '--compare', '--gzip', '--file=before.tar.gz', '--directory=/', '--'] + hostname_plan.files + [hostname_node_member] }}"
+      changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Set hostname using the hostname module"
-  hostname:
-    name: "{{ hostname }}"
+    - name: Save a checksum for recovery
+      ansible.builtin.shell: sha256sum before.tar.gz > SHA256SUMS
+      args:
+        chdir: "{{ hostname_backup.path }}"
 
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Restart `networking` using `ifreload -a`"
-  shell: ifreload -a
-  changed_when: false
+    - name: Save console recovery instructions beside the backup
+      ansible.builtin.copy:
+        dest: "{{ hostname_backup.path }}/RECOVERY.txt"
+        mode: '0600'
+        content: |
+          Rename from {{ hostname_previous }} to {{ hostname }}.
+          Stop other automation. Check hostname -s, /etc/hostname, /etc/hosts,
+          /etc/pve/local, pve-cluster and pveproxy before taking action.
+          The original node directory is retained at /{{ hostname_node_member }}.
+          Do not extract the node archive over a live /etc/pve filesystem.
 
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Get the machine new hostname"
-  command: hostname
-  register: current_hostname_result
-  changed_when: false
-  failed_when: false
+          If the new configuration is healthy, keep it. Otherwise, to roll back
+          an empty standalone node, review any edits made since the backup first.
+          From the root console, restore only the original system files with
+          cd {{ hostname_backup.path }} && sha256sum -c SHA256SUMS && tar -xzf before.tar.gz -C / -- {{ hostname_plan.files | join(' ') }}
+          After successful restoration reboot to activate {{ hostname_previous }}.
 
-- name: "{{ file_sno_type_prefix }} 011: {{ section_name }}, Set the `current_hostname` from `current_hostname_result`"
-  set_fact:
-    current_hostname: "{{ current_hostname_result.stdout }}"
+          Only once the active name, address, node directory and services are
+          verified, clear this run's pending link with
+          test "$(readlink {{ hostname_pending_path }})" = "{{ hostname_backup.path }}" && unlink {{ hostname_pending_path }}
 
-- name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Fail if hostname hasnt changed"
-  fail:
-    msg: "Unable to set `hostname` to {{ hostname }}."
-  when: current_hostname != hostname
+    - name: Show the verified recovery location before making any changes
+      ansible.builtin.debug:
+        msg: "Verified backup and console instructions are in {{ hostname_backup.path }}/RECOVERY.txt."
 
-- name: "{{ file_sno_type_prefix }} 013: {{ section_name }}, Reboot the server"
-  reboot:
-    msg: "Reboot initiated by `Hostname.yml`"
-    reboot_timeout: 600
+    - name: Recheck guest inventory, node identity and system files after backup
+      ansible.builtin.command:
+        argv: [python3, -c, "{{ hostname_preflight }}", "{{ hostname_previous }}", "{{ hostname }}"]
+      register: hostname_recheck
+      changed_when: false
+      failed_when: hostname_recheck.rc != 0 or hostname_recheck.stdout != hostname_inspection.stdout
 
-- name: "{{ file_sno_type_prefix }} 014: {{ section_name }}, Check if folder with new hostname exists in /etc/pve/nodes"
-  stat:
-    path: "/etc/pve/nodes/{{ hostname }}"
-  register: new_hostname_node_dir
+    # An exclusive link prevents a competing run from overwriting the recovery pointer.
+    - name: Mark the verified backup as pending until post-reboot validation succeeds
+      ansible.builtin.command:
+        argv: [ln, -sT, "{{ hostname_backup.path }}", "{{ hostname_pending_path }}"]
 
-- name: "{{ file_sno_type_prefix }} 015: {{ section_name }}, Fail if new hostname folder not found in /etc/pve/nodes"
-  fail:
-    msg: "New hostname folder `/etc/pve/nodes/{{ hostname }}` not found."
-  when: not new_hostname_node_dir.stat.exists
+    - name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Stage the rename without changing the live node identity"
+      block:
+        - name: Update the node's address aliases without modifying unrelated entries
+          ansible.builtin.copy:
+            dest: /etc/hosts
+            content: "{{ hostname_plan.hosts }}"
+          diff: false
 
-- name: "{{ file_sno_type_prefix }} 016: {{ section_name }}, Check if folder with old hostname exists in /etc/pve/nodes"
-  stat:
-    path: "/etc/pve/nodes/{{ old_hostname_from_hostname_command.stdout }}"
-  register: old_hostname_node_dir
+        - name: Confirm the new name resolves to the original local address before reboot
+          ansible.builtin.command:
+            argv: [python3, -c, "{{ hostname_resolution_check }}", "{{ hostname }}", "{{ hostname_plan.addresses | to_json }}"]
+          changed_when: false
+          timeout: 30
 
-- name: "{{ file_sno_type_prefix }} 017: {{ section_name }}, Fail if old hostname folder not found in /etc/pve/nodes"
-  fail:
-    msg: "Old hostname folder `/etc/pve/nodes/{{ old_hostname_from_hostname_command.stdout }}` not found."
-  when: not old_hostname_node_dir.stat.exists
+        - name: Update only matching array name fields in mdadm.conf
+          ansible.builtin.replace:
+            path: /etc/mdadm/mdadm.conf
+            regexp: '^([ \t]*ARRAY[ \t]+[^#\n]*?[ \t]name=){{ hostname_previous | regex_escape }}:'
+            replace: '\g<1>{{ hostname }}:'
+          when: "'etc/mdadm/mdadm.conf' in hostname_plan.files"
 
-- name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Archive old hostname folder and move to backup"
-  shell: |
-    mkdir -p /root/proxmox_automation_install/backups/etc/pve/nodes/
-    tar czf /root/proxmox_automation_install/backups/etc/pve/nodes/{{ old_hostname_from_hostname_command.stdout }}_$(date +%Y%m%d-%H%M%S).tar.gz -C /etc/pve/nodes {{ old_hostname_from_hostname_command.stdout }}
-    rm -rf /etc/pve/nodes/{{ old_hostname_from_hostname_command.stdout }}
-  args:
-    executable: /bin/bash
-  register: archive_old_node_dir
-  failed_when: archive_old_node_dir.rc != 0
+        - name: Set the persistent hostname last so the reboot activates the new identity
+          ansible.builtin.copy:
+            dest: /etc/hostname
+            content: "{{ hostname }}\n"
 
-- name: "{{ file_sno_type_prefix }} 019: {{ section_name }}, Check if /etc/mdadm/mdadm.conf exists"
-  stat:
-    path: /etc/mdadm/mdadm.conf
-  register: mdadm_conf_file
+      rescue:
+        - name: Verify the backup again before pre-reboot rollback
+          ansible.builtin.command:
+            chdir: "{{ hostname_backup.path }}"
+            argv: [sha256sum, --check, SHA256SUMS]
+          changed_when: false
 
-- name: "{{ file_sno_type_prefix }} 020: {{ section_name }}, Check if old hostname followed by ':' exists in mdadm.conf"
-  shell: grep -q "{{ old_hostname_from_hostname_command.stdout }}:" /etc/mdadm/mdadm.conf
-  register: old_hostname_in_mdadm
-  failed_when: false
-  changed_when: false
-  when: mdadm_conf_file.stat.exists
+        - name: Restore only the original system files, never the live Proxmox filesystem
+          ansible.builtin.command:
+            chdir: "{{ hostname_backup.path }}"
+            argv: "{{ ['tar', '--extract', '--gzip', '--file=before.tar.gz', '--directory=/', '--'] + hostname_plan.files }}"
 
-- name: "{{ file_sno_type_prefix }} 021: {{ section_name }}, Replace old hostname: with new hostname: in mdadm.conf"
-  replace:
-    path: /etc/mdadm/mdadm.conf
-    regexp: '\b{{ old_hostname_from_hostname_command.stdout }}:'
-    replace: '{{ hostname }}:'
-  when:
-    - mdadm_conf_file.stat.exists
-    - old_hostname_in_mdadm.rc == 0
+        - name: Verify restored system files
+          ansible.builtin.command:
+            chdir: "{{ hostname_backup.path }}"
+            argv: "{{ ['tar', '--compare', '--gzip', '--file=before.tar.gz', '--directory=/', '--'] + hostname_plan.files }}"
+          changed_when: false
+
+        - name: Clear the pending link after verified rollback
+          ansible.builtin.command:
+            argv: [unlink, "{{ hostname_pending_path }}"]
+
+        - name: Stop after pre-reboot rollback
+          ansible.builtin.fail:
+            msg: >-
+              "{{ ansible_failed_task.name }}" failed. Restored the original system files without rebooting.
+              Backup retained in {{ hostname_backup.path }}.
+
+    # A reboot timeout does not establish which identity is active. Never roll back blindly.
+    - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Activate and verify the new Proxmox identity"
+      block:
+        - name: Reboot and wait for the Proxmox cluster filesystem and web proxy
+          ansible.builtin.reboot:
+            msg: "Activating the verified Proxmox hostname change"
+            reboot_timeout: 600
+            test_command: systemctl is-active --quiet pve-cluster.service && systemctl is-active --quiet pveproxy.service
+
+        - name: Verify the running and persisted hostname, local node link and retained original directory
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import json
+                from pathlib import Path
+                import subprocess
+                import sys
+                old, new = sys.argv[1:]
+                pve = Path('/etc/pve')
+                node = pve / 'nodes' / new
+                members = json.loads((pve / '.members').read_text())
+                if (subprocess.check_output(['hostname', '-s'], text=True).strip() != new
+                        or Path('/etc/hostname').read_text().strip() != new
+                        or not pve.is_mount()
+                        or members.get('nodename') != new
+                        or not node.is_dir() or node.is_symlink()
+                        or (pve / 'local').resolve(strict=True) != node
+                        or not (pve / 'nodes' / old).is_dir()):
+                    sys.exit('The rebooted node identity or the retained configuration could not be verified')
+              - "{{ hostname_previous }}"
+              - "{{ hostname }}"
+          changed_when: false
+
+        - name: Confirm the rebooted node still resolves to its verified local address
+          ansible.builtin.command:
+            argv: [python3, -c, "{{ hostname_resolution_check }}", "{{ hostname }}", "{{ hostname_plan.addresses | to_json }}"]
+          changed_when: false
+          timeout: 30
+
+      rescue:
+        - name: Preserve both node directories and stop for console recovery
+          ansible.builtin.fail:
+            msg: >-
+              Could not verify the rename after reboot during "{{ ansible_failed_task.name }}".
+              The rename remains pending. Consult {{ hostname_backup.path }}/RECOVERY.txt from the console.
+
+    - name: Clear the pending link and keep the original directory and backup
+      ansible.builtin.command:
+        argv: [unlink, "{{ hostname_pending_path }}"]
+
+    - name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Publish the verified node name for later tasks"
+      ansible.builtin.set_fact:
+        current_hostname: "{{ hostname }}"

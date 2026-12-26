@@ -1,71 +1,155 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task_Condition:"
     section_name: "`Hostname`"
-    required_packages:
-      - ifupdown2
-    is_hostname_already_set: null
+    hostname_backup_root: /root/proxmox_automation_install/backups/hostname
+    hostname_label_pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z'
+    is_condition_hostname: false
+
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Read the running node name"
+  ansible.builtin.command: hostname -s
+  register: hostname_running
   changed_when: false
+  check_mode: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Filter out already installed packages"
-  set_fact:
-    required_packages: "{{ required_packages | difference(already_installed_packages) }}"
+- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Validate both short node names"
+  ansible.builtin.assert:
+    that:
+      - hostname is defined and hostname is string
+      - hostname is match(hostname_label_pattern)
+      - hostname | lower != 'localhost'
+      - hostname_running.stdout is match(hostname_label_pattern)
+    fail_msg: "A Proxmox node name must be a single DNS label of 1–63 letters, digits or hyphens, beginning and ending with a letter or digit."
+    quiet: true
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Check if required packages are installed"
-  command: "dpkg-query -W -f='${Package} ${Status}\n' {{ required_packages | join(' ') }}"
-  register: package_check_results
-  ignore_errors: yes
+# Check even on a no-op run. The kernel may already have the new name after a lost SSH connection.
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Check for an interrupted rename"
+  ansible.builtin.stat:
+    path: "{{ hostname_backup_root }}/pending"
+    follow: false
+  register: hostname_pending
+
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Stop before overwriting an unfinished migration"
+  ansible.builtin.fail:
+    msg: >-
+      A hostname change is pending. Check {{ hostname_backup_root }}/pending/RECOVERY.txt
+      from the node console before changing or accepting the node name.
+  when: hostname_pending.stat.exists
+
+- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Determine whether a rename is needed"
+  ansible.builtin.set_fact:
+    hostname_previous: "{{ hostname_running.stdout }}"
+    current_hostname: "{{ hostname_running.stdout }}"
+    is_condition_hostname: "{{ hostname_running.stdout != hostname }}"
+
+# Run the same read-only checks again after archiving, just before committing any changes.
+- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Prepare standalone node and host mapping checks"
+  when: is_condition_hostname
+  ansible.builtin.set_fact:
+    hostname_preflight: |
+      import hashlib
+      import ipaddress
+      import json
+      import os
+      from pathlib import Path
+      import re
+      import subprocess
+      import sys
+
+      old, new = sys.argv[1:]
+      pve = Path('/etc/pve')
+      source = pve / 'nodes' / old
+      target = pve / 'nodes' / new
+
+      def require(condition, reason):
+          if not condition:
+              sys.exit('Hostname change refused: ' + reason)
+
+      require(subprocess.check_output(['hostname', '-s'], text=True).strip() == old,
+              'the running hostname changed during preflight')
+      require(pve.is_mount(), 'the Proxmox configuration filesystem is not mounted')
+      members = json.loads((pve / '.members').read_text())
+      require(members.get('nodename') == old, 'the active Proxmox node does not match the hostname')
+      require('cluster' not in members and 'nodelist' not in members
+              and not os.path.lexists(pve / 'corosync.conf'),
+              'clustered nodes require a planned cluster migration')
+      require(source.is_dir() and not source.is_symlink()
+              and (pve / 'local').resolve(strict=True) == source,
+              'the existing node directory or /etc/pve/local is inconsistent')
+      require(not os.path.lexists(target), 'the target node directory already exists')
+
+      # An empty pmxcfs guest inventory has a version and can omit "ids".
+      guests = json.loads((pve / '.vmlist').read_text())
+      require(isinstance(guests.get('version'), int) and guests.get('ids', {}) == {},
+              'VM or container inventory is nonempty or invalid')
+      for kind in ('qemu-server', 'lxc', 'openvz'):
+          directory = source / kind
+          if os.path.lexists(directory):
+              require(directory.is_dir() and not directory.is_symlink() and not any(directory.iterdir()),
+                      f'guest configuration found in {directory}')
+      for filename in ('config', 'host.fw', 'pveproxy-ssl.pem', 'pveproxy-ssl.key'):
+          path = source / filename
+          require(not path.exists() or path.stat().st_size == 0,
+                  f'{path} requires a separate migration to the new node')
+
+      def unreadable_tree(error):
+          raise error
+
+      node_paths = [source]
+      for parent, directories, filenames in os.walk(source, onerror=unreadable_tree):
+          node_paths.extend(Path(parent) / entry for entry in directories + filenames)
+
+      hosts = Path('/etc/hosts')
+      persistent = Path('/etc/hostname')
+      mdadm = Path('/etc/mdadm/mdadm.conf')
+      files = [hosts, persistent]
+      if os.path.lexists(mdadm):
+          files.append(mdadm)
+      for path in files:
+          require(path.is_file() and not path.is_symlink(), f'{path} is not a regular file')
+      require(persistent.read_text().strip().split('.')[0] == old,
+              '/etc/hostname disagrees with the running hostname')
+
+      # Only edit aliases on this node's address lines. Preserve comments, spacing and DNS suffixes.
+      interfaces = json.loads(subprocess.check_output(['ip', '-j', 'address', 'show']))
+      local = {ipaddress.ip_address(a['local']) for nic in interfaces for a in nic['addr_info']}
+      addresses = set()
+      result = []
+      for line in hosts.read_text().splitlines(keepends=True):
+          body, marker, comment = line.partition('#')
+          fields = body.split()
+          if len(fields) >= 2:
+              labels = [alias.split('.')[0].lower() for alias in fields[1:]]
+              require(new.lower() not in labels, 'the new name is already present in /etc/hosts')
+              if old.lower() in labels:
+                  addr = ipaddress.ip_address(fields[0])
+                  require(addr in local and not addr.is_loopback and not addr.is_unspecified,
+                          f'{old} maps to a nonlocal or loopback address in /etc/hosts')
+                  addresses.add(str(addr))
+                  body = re.sub(r'(?<=\s)' + re.escape(old) + r'(?=[.\s]|$)', new, body, flags=re.I)
+                  if old.lower() not in [alias.lower() for alias in fields[1:]]:
+                      # An FQDN alone may not resolve by short name after boot.
+                      body = body.rstrip() + ' ' + new + body[len(body.rstrip()):]
+          result.append(body + marker + comment)
+      require(addresses, 'no non-loopback local address for the old name in /etc/hosts')
+      print(json.dumps({
+          'hosts': ''.join(result),
+          'addresses': sorted(addresses),
+          'files': [str(path.relative_to('/')) for path in files],
+          'node_paths': sorted(str(path.relative_to('/')) for path in node_paths),
+          'digests': [hashlib.sha256(path.read_bytes()).hexdigest() for path in files],
+      }))
+
+- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Verify standalone status, empty guest inventory and local IP mappings"
+  ansible.builtin.command:
+    argv: [python3, -c, "{{ hostname_preflight }}", "{{ hostname_previous }}", "{{ hostname }}"]
+  register: hostname_inspection
   changed_when: false
-  failed_when: false
-  when: required_packages is defined and required_packages | length > 0
+  check_mode: false
+  when: is_condition_hostname
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Collect missing packages from stdout"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.0] }}"
-  loop: "{{ package_check_results.stdout_lines | map('split', ' ') | map('list') | list }}"
-  when: 
-    - required_packages is defined and required_packages | length > 0
-    - "item[1] != 'install' or item[2] != 'ok' or item[3] != 'installed'"
-
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Collect missing packages from stderr"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.split(' ')[-1]] }}"
-  loop: "{{ package_check_results.stderr_lines }}"
-  when: 
-    - required_packages is defined and required_packages | length > 0
-    - "'no packages found matching' in item"
-
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Add already installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + (required_packages | difference(missing_packages))) | unique }}"
-  when: 
-    - required_packages is defined and required_packages | length > 0
-
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Install missing required packages"
-  apt:
-    name: "{{ missing_packages }}"
-    state: present
-  when: missing_packages is defined and missing_packages | length > 0
-
-# For when the `missing_packages` are installed
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Add new installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + missing_packages) | unique }}"
-  when: missing_packages is defined and missing_packages | length > 0
-
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Check if `hostname` is defined and not empty"
-  fail:
-    msg: "The variable 'hostname' is not defined or is empty."
-  when: hostname is not defined or hostname == '' or hostname is none
-
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Check if `hostname` is already set"
-  shell: "hostname | grep -qo '^{{ hostname }}$'"
-  register: is_hostname_already_set
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Set `is_condition_hostname` based on conditions"
-  set_fact:
-    is_condition_hostname: true
-  when: is_hostname_already_set.rc != 0
+- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Record the verified rename plan"
+  ansible.builtin.set_fact:
+    hostname_plan: "{{ hostname_inspection.stdout | from_json }}"
+  no_log: true
+  when: is_condition_hostname

@@ -42,9 +42,12 @@
 
     - name: "Create Let's Encrypt Staging account"
       shell: |
-        expect -c 'set timeout 90; spawn pvenode acme account register le-staging temporary@temporary.com \
+        expect -c 'set timeout 90; spawn pvenode acme account register le-staging $env(PVE_ACME_CONTACT) \
           --directory https://acme-staging-v02.api.letsencrypt.org/directory; \
           expect -timeout 120 {Do you agree to the above terms? \[y|N\]:}; send "y\r"; expect eof'
+      environment:
+        PVE_ACME_CONTACT: "{{ acme_contact_email | default(email_to) }}"
+      no_log: true
       register: create_le_staging_result
       when: should_le_staging_be_created
 
@@ -56,9 +59,12 @@
 # Let's Encrypt Production account
 - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Create Let's Encrypt Production account"
   shell: |
-    expect -c 'set timeout 90; spawn pvenode acme account register le-v2 temporary@temporary.com \
+    expect -c 'set timeout 90; spawn pvenode acme account register le-v2 $env(PVE_ACME_CONTACT) \
       --directory https://acme-v02.api.letsencrypt.org/directory; \
       expect -timeout 120 {Do you agree to the above terms? \[y|N\]:}; send "y\r"; expect eof'
+  environment:
+    PVE_ACME_CONTACT: "{{ acme_contact_email | default(email_to) }}"
+  no_log: true
   register: create_le_production_result
   when: should_le_production_be_created
 

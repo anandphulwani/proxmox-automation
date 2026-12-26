@@ -76,6 +76,30 @@ cp vault.yml.template vault.yml
 ### Step 4: Replace Values in `vault.yml`
 Replace the placeholder values in `vault.yml` with actual values. Look for all variables enclosed in `<< >>` and provide the appropriate values.
 
+#### Notification destinations
+
+Fail2ban blocks SSH and WebGUI clients locally by default. To send alerts to [ntfy](https://docs.ntfy.sh/publish/),
+set `fail2ban_ntfy_enabled` to `true` and provide an HTTPS topic URL for each event you want.
+For example, to publish bans only, replace the example host and topic in these settings.
+
+```yaml
+fail2ban_ntfy_enabled: true
+fail2ban_ntfy_urls:
+  banned: "https://alerts.example.org/your-private-ban-topic"
+```
+
+The supported keys are `successful`, `failed` and `banned`. Each applies to both SSH and the WebGUI.
+An alert includes the node hostname, service, event and client IP. Use a server you trust,
+restrict access to the topic and keep the URLs private. Use `https://host[:port]/topic`
+without credentials or query parameters.
+
+On existing nodes, run the playbook through the Fail2ban stage to retire the old destinations.
+Leaving these options out or setting `fail2ban_ntfy_enabled: false` disables the managed alerts
+and keeps local bans enabled.
+
+New Let's Encrypt accounts use `email_to` unless you set `acme_contact_email`.
+Existing accounts keep their registered contacts.
+
 ### Step 5: Run the Playbook
 Use one of the following commands to run the Ansible playbook:
 

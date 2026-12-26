@@ -311,7 +311,7 @@
     - name: ""
       import_tasks: includes/pretask_taskandtaskcondition_message_sno_increment.yml
 
-    # `Fail2ban` (will run only once, until files being changed is modified after running this or `fail2ban_filters_and_actions` content is changed or until forced)
+    # `Fail2ban` (local bans and optional ntfy notifications)
     - name: ""
       import_tasks: tasks_conditions/fail2ban.yml
 

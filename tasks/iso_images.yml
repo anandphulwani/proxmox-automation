@@ -1,70 +1,308 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`ISO Images`"
-  changed_when: false
+    # Allow five seconds per process for termination and a final reporting interval.
+    iso_job_limit: "{{ (filtered_iso_files | map(attribute='timeout') | map('int') | sum) + 5 * (filtered_iso_files | length) + 30 }}"
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Download `VirtIO.iso` file if it does not exist"
-  get_url:
-    url: "{{ virtio_iso_link.stdout }}"
-    dest: /var/lib/vz/template/iso/{{ virtio_iso_parentdir.stdout }}.iso
-  when: not virtio_iso_of_specific_version_exists.stat.exists
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Install aria2 when needed"
+  ansible.builtin.apt:
+    name: aria2
+    state: present
+  when: filtered_iso_files | length > 0 and iso_aria2.rc != 0
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Generate aria2c download script"
-  copy:
-    dest: /tmp/download_all_iso.sh
-    content: |
-      #!/bin/bash
-      {% for item in filtered_iso_files %}
-      unbuffer aria2c -x {{ item.simultaneous_connections }} -s {{ item.simultaneous_connections }} \
-        -d /var/lib/vz/template/iso -o {{ item.name }} "{{ item.url }}" \
-        > /tmp/aria2c_download_iso_{{ item.name }}.log 2>&1
-      {% endfor %}
-  when: filtered_iso_files | length > 0
+- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Download pending images"
+  when: filtered_iso_files | length > 0 and not ansible_check_mode
+  block:
+    - name: Create a private workspace for this run
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: proxmox-iso-
+      register: iso_work
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Set execute permission on the script"
-  file:
-    path: "/tmp/download_all_iso.sh"
-    owner: root
-    group: root
-    mode: '0755'
-    state: file
+    - name: Prepare the bounded ISO downloader
+      ansible.builtin.copy:
+        dest: "{{ iso_work.path }}/download.py"
+        mode: '0600'
+        content: |
+          """Download the queue sequentially. Every image has its own deadline."""
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Run download script asynchronously"
-  shell: /tmp/download_all_iso.sh
-  async: 7200
-  poll: 0
-  register: download_job
+          import fcntl
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import selectors
+          import shutil
+          import subprocess
+          import sys
+          import time
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Check for matching number in log with delay"
-  shell: |
-    #!/bin/bash
 
-    while true; do
-      if grep -q "(OK):download completed." "/tmp/aria2c_download_iso_{{ item.0.name }}.log"; then
-        echo "SUCCESS_FOUND"
-        break
-      fi
+          class DownloadError(Exception):
+              pass
 
-      match=$(grep -oP '\[#.{5}\S.*\(\K\d{1,2}(?=%\))' "/tmp/aria2c_download_iso_{{ item.0.name }}.log" | tail -n 1)
-      echo $match
-      
-      if [[ ! -z "$match" ]]; then
-        if (( match >= {{ item.1 }} )); then
-          echo "THRESHOLD_REACHED: $match >= {{ item.1 }}"
-          break
-        fi
-      fi
 
-      sleep 2
-    done
-  args:
-    executable: /bin/bash
-  failed_when: false
-  loop: "{{ filtered_iso_files | product([1,3,5,10,20,30,40,50,60,70,80,90,92,95,97,100]) | list }}"
-  loop_control:
-    label: "{{ item.0.name }} - {{ '%02d' | format(item.1) }}% Done..."
+          COUNTERS = re.compile(rb"\[#[0-9a-f]+ (\d+)B/(\d+)B")
+          ERRORS = {
+              2: "network timeout",
+              3: "file not found",
+              4: "file not found",
+              5: "download speed too low",
+              6: "network error",
+              7: "interrupted or unfinished transfer",
+              8: "server does not support resume",
+              9: "insufficient disk space",
+              19: "name resolution failed",
+              22: "HTTP response error",
+              24: "authorization failed",
+              29: "server temporarily unavailable",
+              32: "checksum mismatch",
+          }
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Remove `download_all_iso.sh` and `aria2c_download_iso_*` log files if exists"
-  shell: "rm -rf /tmp/download_all_iso.sh /tmp/aria2c_download_iso_*"
-  changed_when: false
+
+          def check_time(deadline):
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  raise DownloadError("download deadline exceeded")
+              return remaining
+
+
+          def transfer(args, deadline, stall_timeout, progress):
+              """Read byte counters for progress only. aria2's exit code decides success."""
+              last_change = time.monotonic()
+              downloaded = percent = 0
+              pending = b""
+              with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                  try:
+                      with selectors.DefaultSelector() as selector:
+                          selector.register(proc.stdout, selectors.EVENT_READ)
+                          while proc.poll() is None:
+                              remaining = check_time(deadline)
+                              idle = stall_timeout - (time.monotonic() - last_change)
+                              if idle <= 0:
+                                  raise DownloadError(f"no download progress for {stall_timeout}s")
+                              if not selector.select(min(remaining, idle, 1)):
+                                  continue
+                              chunk = proc.stdout.read1(65536)
+                              if not chunk:
+                                  proc.wait(timeout=min(check_time(deadline), max(1, idle)))
+                                  break
+                              lines = (pending + chunk.replace(b"\r", b"\n")).split(b"\n")
+                              pending = lines.pop()[-256:]
+                              for line in lines:
+                                  match = COUNTERS.search(line)
+                                  if not match:
+                                      continue
+                                  current, total = map(int, match.groups())
+                                  if current > downloaded:
+                                      last_change = time.monotonic()
+                                      downloaded = current
+                                  if total:
+                                      reached = min(99, current * 100 // total)
+                                      if reached > percent:
+                                          progress(percent, reached)
+                                          percent = reached
+                      if proc.returncode:
+                          reason = ERRORS.get(proc.returncode, "transfer failed")
+                          raise DownloadError(f"{reason} (aria2 exit {proc.returncode})")
+                      return percent
+                  except DownloadError as exc:
+                      raise DownloadError(f"{exc}, last progress {percent}% ({downloaded} bytes reported)") from exc
+                  finally:
+                      if proc.poll() is None:
+                          proc.terminate()
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              proc.kill()
+
+
+          def download(config, directory, progress):
+              deadline = time.monotonic() + int(config["timeout"])
+              name = config["name"]
+              if Path(name).name != name or name.startswith(".") or not name.lower().endswith(".iso"):
+                  raise DownloadError("invalid ISO filename")
+              final = directory / name
+              part = directory / (name + ".part")
+              control = directory / (name + ".part.aria2")
+              source = directory / (name + ".part.source")
+              for path in (part, control, source, final):
+                  if path.is_symlink() or (path.exists() and not path.is_file()):
+                      raise DownloadError(f"unsafe destination: {path.name}")
+
+              size = int(config["size"])
+              checksum = config.get("sha256", "").lower()
+              etag = config.get("etag", "")
+              strong_tag = re.fullmatch(r'"[^\r\n"]*"', etag)
+              # A URL and file size alone cannot identify the contents of a partial ISO.
+              identity = hashlib.sha256(json.dumps([config["url"], size, checksum, etag]).encode()).hexdigest()
+              can_resume = config["resume"] and (checksum or strong_tag)
+              resume = (can_resume and part.exists() and control.exists() and source.exists()
+                        and source.read_text() == identity)
+              if not resume:
+                  for path in (part, control, source):
+                      path.unlink(missing_ok=True)
+              allocated = part.stat().st_blocks * 512 if resume else 0
+              if size > shutil.disk_usage(directory).free + allocated:
+                  raise DownloadError("insufficient disk space for staged ISO")
+              source.write_text(identity)
+
+              args = [
+                  "aria2c", "--no-conf", "--enable-color=false", "--human-readable=false",
+                  "--summary-interval=1", "--show-console-readout=true", "--console-log-level=warn",
+                  "--follow-metalink=false", "--follow-torrent=false", "--auto-file-renaming=false",
+                  "--continue=true", "--always-resume=false", "--auto-save-interval=5",
+                  "--file-allocation=none",
+                  "--max-file-not-found=1", f"--stop-with-process={os.getpid()}",
+                  f"--max-connection-per-server={config['simultaneous_connections']}",
+                  f"--split={config['simultaneous_connections']}",
+                  f"--connect-timeout={config['connect_timeout']}", f"--timeout={config['network_timeout']}",
+                  f"--max-tries={config['max_tries']}", f"--retry-wait={config['retry_wait']}",
+                  f"--dir={directory}", f"--out={part.name}",
+              ]
+              if strong_tag:
+                  args.append(f"--header=If-Match: {etag}")
+              try:
+                  percent = transfer(args + ["--", config["url"]], deadline, int(config["stall_timeout"]), progress)
+              except DownloadError as exc:
+                  if can_resume and part.exists() and control.exists():
+                      raise DownloadError(f"{exc}. Partial file retained for resume on rerun.") from exc
+                  raise
+
+              actual = part.stat().st_size
+              if not actual or (size and actual != size):
+                  raise DownloadError(f"size mismatch (expected {size or 'nonempty'}, received {actual})")
+              if checksum:
+                  digest = hashlib.sha256()
+                  with part.open("rb") as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                          check_time(deadline)
+                          digest.update(chunk)
+                  if digest.hexdigest() != checksum:
+                      raise DownloadError("SHA-256 checksum mismatch")
+
+              check_time(deadline)
+              part.replace(final)
+              source.unlink(missing_ok=True)
+              # Older playbooks downloaded directly into the final filename.
+              (directory / (name + ".aria2")).unlink(missing_ok=True)
+              # Fast transfers may finish before the first aria2 progress summary.
+              progress(percent, 100)
+
+
+          def run_queue(directory, events):
+              request = json.load(sys.stdin)
+              for index, image in enumerate(request["files"]):
+                  def progress(previous, current):
+                      for threshold in request["thresholds"]:
+                          if previous < threshold <= current:
+                              print(f"{index}:{threshold}% Done", file=events, flush=True)
+
+                  config = dict(image, **request["limits"])
+                  config["timeout"] = image["timeout"]
+                  config["resume"] = request["resume"]
+                  try:
+                      download(config, directory, progress)
+                  except (DownloadError, OSError, subprocess.SubprocessError) as exc:
+                      print(f"{image['name']}: {exc}", file=sys.stderr, flush=True)
+                      print(f"{index}:Failed", file=events, flush=True)
+                      if request["fail_on_error"]:
+                          return 1
+              return 0
+
+
+          def main():
+              directory = Path(sys.argv[1])
+              with open(sys.argv[2], "x") as events:
+                  try:
+                      # Concurrent runs must not replace each other's partial files.
+                      lock = os.open(directory, os.O_DIRECTORY)
+                      try:
+                          fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                          return run_queue(directory, events)
+                      finally:
+                          os.close(lock)
+                  except BlockingIOError:
+                      print("Another download is using the ISO directory", file=sys.stderr)
+                      return 1
+                  finally:
+                      # Release pending waits even on early termination.
+                      print("Stopped", file=events)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+    - name: Record a shared deadline for all progress waits
+      ansible.builtin.set_fact:
+        iso_deadline: "{{ (now(fmt='%s') | int) + (iso_job_limit | int) }}"
+
+    - name: Start sequential downloads with individual timeouts
+      ansible.builtin.command:
+        argv: [python3, "{{ iso_work.path }}/download.py", "{{ iso_directory }}", "{{ iso_work.path }}/progress"]
+        stdin: >-
+          {{ {'files': filtered_iso_files, 'limits': iso_limits, 'thresholds': iso_thresholds,
+              'resume': iso_download_resume | default(true) | bool,
+              'fail_on_error': iso_download_fail_on_error | default(true) | bool} | to_json }}
+      async: "{{ iso_job_limit }}"
+      poll: 0
+      no_log: true
+      register: iso_job
+
+    - name: Check that the progress monitor started
+      ansible.builtin.wait_for:
+        path: "{{ iso_work.path }}/progress"
+        timeout: 10
+      register: iso_started
+      failed_when: false
+      when: iso_thresholds | length > 0
+
+    # Progress is informational. A missing progress file cannot mask a failed job.
+    - name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Display download progress"
+      ansible.builtin.wait_for:
+        path: "{{ iso_work.path }}/progress"
+        search_regex: "^(?:{{ item.0 }}:(?P<event>{{ item.1 }}% Done|Failed)|Stopped)$"
+        sleep: "{{ iso_poll_seconds }}"
+        timeout: "{{ [0, (iso_deadline | int) - (now(fmt='%s') | int)] | max }}"
+      loop: "{{ range(filtered_iso_files | length) | product(iso_thresholds) | list if iso_started.path is defined else [] }}"
+      loop_control:
+        label: >-
+          {{ filtered_iso_files[item.0].name }} -
+          {{ iso_progress.match_groupdict.event | default('Stopped', true)
+             if iso_progress.item | default([]) == item else item.1 ~ '%' }}
+      register: iso_progress
+      failed_when: false
+      # Inside a loop the registered result describes the previous threshold.
+      # After a failure, skip the rest unless a new optional image starts.
+      when: >-
+        (item.1 == iso_thresholds[0] and (item.0 == 0 or not (iso_download_fail_on_error | default(true) | bool))) or
+        '% Done' in (iso_progress.match_groupdict.event | default('', true))
+
+    - name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check the actual download result"
+      ansible.builtin.async_status:
+        jid: "{{ iso_job.ansible_job_id }}"
+      register: iso_result
+      until: iso_result is finished or (now(fmt='%s') | int) >= (iso_deadline | int)
+      retries: "{{ (iso_job_limit | int) // (iso_poll_seconds | int) + 2 }}"
+      delay: "{{ iso_poll_seconds }}"
+      failed_when: iso_result is not finished or iso_result.rc | default(1) | int != 0
+
+    - name: Report any failed optional downloads
+      ansible.builtin.debug:
+        msg: "{{ iso_result.stderr_lines }}"
+      when: iso_result.stderr | default('') | length > 0
+
+  always:
+    - name: Remove the completed Ansible job record
+      ansible.builtin.async_status:
+        jid: "{{ iso_job.ansible_job_id }}"
+        mode: cleanup
+      when: iso_job.ansible_job_id is defined and iso_result is defined and iso_result is finished
+
+    - name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Clean up only this run's workspace"
+      ansible.builtin.file:
+        path: "{{ iso_work.path }}"
+        state: absent
+      when: iso_work.path is defined

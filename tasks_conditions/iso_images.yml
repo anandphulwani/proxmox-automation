@@ -1,134 +1,180 @@
 - name: "Declare all variables"
-  set_fact:
+  ansible.builtin.set_fact:
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task_Condition:"
     section_name: "`ISO Images`"
-    required_packages:
-      - curl
-      - aria2
-      - expect
-    package_check_results: null
-    missing_packages: []
-    virtio_iso_archive_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/"
-    virtio_iso_link: null
-    virtio_iso_parentdir: null
-    virtio_iso_of_specific_version_exists: null
+    iso_directory: "{{ iso_download_directory | default('/var/lib/vz/template/iso') }}"
+    iso_archive_url: "{{ virtio_iso_archive_url | default('https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/') }}"
+    iso_limits:
+      timeout: "{{ iso_download_timeout | default(7200) | int }}"
+      connect_timeout: "{{ iso_download_connect_timeout | default(15) | int }}"
+      network_timeout: "{{ iso_download_network_timeout | default(60) | int }}"
+      stall_timeout: "{{ iso_download_stall_timeout | default(300) | int }}"
+      max_tries: "{{ iso_download_max_tries | default(3) | int }}"
+      retry_wait: "{{ iso_download_retry_wait | default(15) | int }}"
+    iso_poll_seconds: "{{ iso_download_poll_interval | default(5) | int }}"
+    iso_thresholds: "{{ iso_download_progress_thresholds | default([1, 3, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 92, 95, 97, 100]) }}"
+    iso_candidates: "{{ iso_files_to_download | default([]) }}"
     filtered_iso_files: []
-  changed_when: false
+    is_condition_iso_images: false
 
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Filter out already installed packages"
-  set_fact:
-    required_packages: "{{ required_packages | difference(already_installed_packages) }}"
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Validate ISO download settings"
+  ansible.builtin.assert:
+    that:
+      - iso_limits.timeout | int > 0
+      - iso_limits.connect_timeout | int > 0
+      - iso_limits.network_timeout | int > 0
+      - iso_limits.stall_timeout | int > 0
+      - iso_limits.max_tries | int > 0
+      - iso_limits.retry_wait | int >= 0
+      - iso_poll_seconds | int > 0
+      - iso_thresholds is sequence and iso_thresholds is not string
+      - iso_thresholds | difference(range(1, 101) | list) | length == 0
+      - iso_thresholds == iso_thresholds | unique | sort
+      - iso_candidates is sequence and iso_candidates is not mapping and iso_candidates is not string
+    quiet: true
 
-- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Check if required packages are installed"
-  command: "dpkg-query -W -f='${Package} ${Status}\n' {{ required_packages | join(' ') }}"
-  register: package_check_results
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-  when: required_packages is defined and required_packages | length > 0
+# Use Ansible's HTTP client so discovery never needs to install packages.
+- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Discover the latest VirtIO ISO"
+  block:
+    - name: Read the newest releases first
+      ansible.builtin.uri:
+        url: "{{ iso_archive_url }}?C=M;O=D"
+        return_content: true
+        timeout: "{{ iso_limits.network_timeout }}"
+      timeout: "{{ (iso_limits.network_timeout | int) + (iso_limits.connect_timeout | int) }}"
+      register: iso_archive
+      until: iso_archive is succeeded
+      retries: "{{ (iso_limits.max_tries | int) - 1 }}"
+      delay: "{{ iso_limits.retry_wait }}"
+      check_mode: false
 
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Collect missing packages from stdout"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.0] }}"
-  loop: "{{ package_check_results.stdout_lines | default([]) | map('split', ' ') | map('list') | list }}"
-  when:
-    - required_packages is defined and required_packages | length > 0
-    - "item[1] != 'install' or item[2] != 'ok' or item[3] != 'installed'"
+    - name: Identify the latest release directory
+      ansible.builtin.set_fact:
+        iso_release: "{{ iso_archive.content | regex_findall(release_pattern) | first | default('') }}"
+      vars:
+        release_pattern: 'href="(virtio-win-[0-9][0-9.-]*)/"'
+      failed_when: iso_release | length == 0
 
-- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Collect missing packages from stderr"
-  set_fact:
-    missing_packages: "{{ missing_packages + [item.split(' ')[-1]] }}"
-  loop: "{{ package_check_results.stderr_lines | default([]) }}"
-  when:
-    - required_packages is defined and required_packages | length > 0
-    - "'no packages found matching' in item"
+    - name: Check that the release contains virtio-win.iso
+      ansible.builtin.uri:
+        url: "{{ iso_archive_url }}{{ iso_release }}/"
+        return_content: true
+        timeout: "{{ iso_limits.network_timeout }}"
+      timeout: "{{ (iso_limits.network_timeout | int) + (iso_limits.connect_timeout | int) }}"
+      register: iso_release_page
+      until: iso_release_page is succeeded
+      retries: "{{ (iso_limits.max_tries | int) - 1 }}"
+      delay: "{{ iso_limits.retry_wait }}"
+      check_mode: false
 
-- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Add already installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + (required_packages | difference(missing_packages))) | unique }}"
-  when:
-    - required_packages is defined and required_packages | length > 0
+    - name: Verify the VirtIO download link
+      ansible.builtin.assert:
+        that: "'href=\"virtio-win.iso\"' in iso_release_page.content"
+        quiet: true
 
-- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Install missing required packages"
-  apt:
-    name: "{{ missing_packages }}"
-    state: present
-  when: missing_packages is defined and missing_packages | length > 0
+    - name: Include VirtIO in the same checks as configured images
+      ansible.builtin.set_fact:
+        iso_candidates: "{{ [virtio_image] + iso_candidates }}"
+      vars:
+        virtio_image:
+          name: "{{ iso_release }}.iso"
+          url: "{{ iso_archive_url }}{{ iso_release }}/virtio-win.iso"
+          simultaneous_connections: 1
+  rescue:
+    - name: Report failed VirtIO discovery
+      ansible.builtin.fail:
+        msg: "Could not discover the VirtIO ISO during {{ ansible_failed_task.name }}"
+      when: iso_download_fail_on_error | default(true) | bool
 
-# For when the `missing_packages` are installed
-- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Add new installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + missing_packages) | unique }}"
-  when: missing_packages is defined and missing_packages | length > 0
+    - name: Continue with configured images only
+      ansible.builtin.debug:
+        msg: "Skipping VirtIO after discovery failed during {{ ansible_failed_task.name }}."
 
-- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Extract latest `VirtIO.iso` parent directory from Fedora archive"
-  shell: |
-    archive_page=$(curl -fsSL --retry 3 "{{ virtio_iso_archive_url }}?C=M;O=D") || exit 1
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Validate ISO names, sources and limits"
+  ansible.builtin.assert:
+    that:
+      - item.name is string and item.name is match(iso_filename_pattern)
+      - item.url is string and item.url is match('^https?://\S+$')
+      - item.simultaneous_connections | int >= 1
+      - item.simultaneous_connections | int <= 16
+      - item.timeout | default(iso_limits.timeout) | int > 0
+      - item.sha256 is not defined or (item.sha256 is string and item.sha256 is match('^[a-fA-F0-9]{64}\Z'))
+    quiet: true
+  vars:
+    iso_filename_pattern: '(?i)^[^./\\\r\n][^/\\\r\n]*\.iso\Z'
+  loop: "{{ iso_candidates }}"
+  loop_control:
+    label: "{{ item.name | default('unnamed ISO') }}"
 
-    printf '%s\n' "$archive_page" | \
-    grep -oP 'href="\Kvirtio-win-[0-9][0-9.-]*(?=/")' | \
-    head -n 1
-  register: virtio_iso_parentdir
-  changed_when: false
-  failed_when: virtio_iso_parentdir.rc != 0 or virtio_iso_parentdir.stdout | length == 0
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Reject duplicate destinations"
+  ansible.builtin.assert:
+    that: iso_candidates | map(attribute='name') | unique | length == iso_candidates | length
+    quiet: true
 
-- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Extract `VirtIO.iso` download link from latest Fedora archive directory"
-  shell: |
-    release_url="{{ virtio_iso_archive_url }}{{ virtio_iso_parentdir.stdout }}/"
+- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Inspect existing images"
+  ansible.builtin.stat:
+    path: "{{ iso_directory }}/{{ item.name }}"
+    get_checksum: "{{ item.sha256 is defined }}"
+    checksum_algorithm: sha256
+  register: iso_local
+  loop: "{{ iso_candidates }}"
+  loop_control:
+    label: "{{ item.name }}"
 
-    release_page=$(curl -fsSL --retry 3 "$release_url") || exit 1
-
-    iso_file=$(printf '%s\n' "$release_page" | \
-    grep -oP 'href="\Kvirtio-win\.iso(?=")' | \
-    head -n 1)
-
-    if [ -n "$iso_file" ]; then
-      echo "${release_url}${iso_file}"
-    else
-      exit 1
-    fi
-  register: virtio_iso_link
-  changed_when: false
-  failed_when: virtio_iso_link.rc != 0 or virtio_iso_link.stdout | length == 0
-
-- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Check if specific version of the `VirtIO.iso` file exists"
-  stat:
-    path: "/var/lib/vz/template/iso/{{ virtio_iso_parentdir.stdout }}.iso"
+# Legacy downloads may have been preallocated at full size before completion.
+- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Detect legacy partial downloads"
+  ansible.builtin.stat:
+    path: "{{ iso_directory }}/{{ item.name }}.aria2"
     get_checksum: false
-  register: virtio_iso_of_specific_version_exists
+  register: iso_legacy
+  loop: "{{ iso_candidates }}"
+  loop_control:
+    label: "{{ item.name }}"
 
-- name: "{{ file_sno_type_prefix }} 011: {{ section_name }}, Get remote ISO files size"
-  uri:
+# HEAD is advisory. A mirror may allow GET only or omit Content-Length.
+- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Inspect remote size and version"
+  ansible.builtin.uri:
     url: "{{ item.url }}"
     method: HEAD
-  register: remote_head_results
-  loop: "{{ iso_files_to_download }}"
+    timeout: "{{ iso_limits.network_timeout }}"
+  timeout: "{{ (iso_limits.network_timeout | int) + (iso_limits.connect_timeout | int) }}"
+  register: iso_headers
+  failed_when: false
+  check_mode: false
+  no_log: true
+  loop: "{{ iso_candidates }}"
   loop_control:
+    index_var: iso_index
+  when: item.sha256 is not defined or iso_local.results[iso_index].stat.checksum | default('') != item.sha256 | lower
+
+- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Select missing, incomplete or changed images"
+  ansible.builtin.set_fact:
+    filtered_iso_files: "{{ filtered_iso_files + [item | combine(metadata)] }}"
+  vars:
+    local_image: "{{ iso_local.results[iso_index].stat }}"
+    head: "{{ iso_headers.results[iso_index] }}"
+    metadata:
+      size: "{{ (head.content_length | default(0) | int) if head.status | default(0) == 200 else 0 }}"
+      etag: "{{ (head.etag | default('')) if head.status | default(0) == 200 else '' }}"
+      timeout: "{{ item.timeout | default(iso_limits.timeout) | int }}"
+  loop: "{{ iso_candidates }}"
+  loop_control:
+    index_var: iso_index
     label: "{{ item.name }}"
+  when: >-
+    not local_image.exists or
+    (item.sha256 is defined and local_image.checksum | default('') != item.sha256 | lower) or
+    (item.sha256 is not defined and
+     (iso_legacy.results[iso_index].stat.exists or metadata.size | int <= 0 or local_image.size != metadata.size | int))
 
-- name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Get local files stat"
-  stat:
-    path: "/var/lib/vz/template/iso/{{ item.name }}"
-    get_checksum: false
-  register: local_stat_results
-  loop: "{{ iso_files_to_download }}"
-  loop_control:
-    label: "{{ item.name }}"
+- name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Check if aria2 is available"
+  ansible.builtin.shell: command -v aria2c
+  register: iso_aria2
+  changed_when: false
+  failed_when: iso_aria2.rc not in [0, 1, 127]
+  check_mode: false
+  when: filtered_iso_files | length > 0
 
-- name: "{{ file_sno_type_prefix }} 013: {{ section_name }}, Filter iso_files_to_download where size doesn't match or file is missing"
-  set_fact:
-    filtered_iso_files: >-
-      {{
-        filtered_iso_files + [iso_files_to_download[item_index]]
-        if (not local_stat_results.results[item_index].stat.exists)
-        or (remote_head_results.results[item_index].content_length | int != local_stat_results.results[item_index].stat.size | default(0))
-        else filtered_iso_files
-      }}
-  loop: "{{ range(0, iso_files_to_download | length) | list }}"
-  loop_control:
-    loop_var: item_index
-
-- name: "{{ file_sno_type_prefix }} 014: {{ section_name }}, Set `is_condition_iso_images` based on conditions"
-  set_fact:
-    is_condition_iso_images: true
-  when: not virtio_iso_of_specific_version_exists.stat.exists or (filtered_iso_files | length > 0)
+- name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Set `is_condition_iso_images` based on pending downloads"
+  ansible.builtin.set_fact:
+    is_condition_iso_images: "{{ filtered_iso_files | length > 0 }}"

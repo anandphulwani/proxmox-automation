@@ -3,8 +3,80 @@
     file_sno_type_prefix: "{{ '%02d' | format(pretask_taskandtaskcondition_message_sno | int) }}-Task:"
     section_name: "`Post gathering facts-Get and Set common variables`"
     current_hostname: null
+    pveversion_result: null
+    proxmox_version: null
+    proxmox_version_major: null
+    proxmox_version_minor: null
+    proxmox_version_patch: null
+    proxmox_version_directories: null
+    proxmox_version_ranges: []
+    proxmox_version_folders: []
+    proxmox_tasks_paths: []
+    proxmox_tasks_conditions_paths: []
   changed_when: false
 
 - name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Get current hostname"
   set_fact:
     current_hostname: "{{ ansible_hostname }}"
+
+- name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Get the installed Proxmox VE version"
+  command: pveversion
+  register: pveversion_result
+  changed_when: false
+  check_mode: false
+
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Check if the output of `pveversion` is valid"
+  fail:
+    msg: "Unexpected output of `pveversion`: {{ pveversion_result.stdout }}"
+  when: pveversion_result.stdout is not match('^pve-manager/[0-9]+[.][0-9]+([.][0-9]+)?(-[0-9]+)?(/| |$)')
+
+# Ignore the package revision and build hash. A missing patch number means zero.
+- name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Set `proxmox_version` and the major, minor and patch versions"
+  set_fact:
+    proxmox_version: "{{ version_parts | join('.') }}"
+    proxmox_version_major: "{{ version_parts[0] }}"
+    proxmox_version_minor: "{{ version_parts[1] }}"
+    proxmox_version_patch: "{{ version_parts[2] }}"
+  vars:
+    version_parts: "{{ (pveversion_result.stdout.split('/')[1].split(' ')[0].split('-')[0].split('.') + ['0'])[:3] }}"
+
+- name: "{{ file_sno_type_prefix }} 005: {{ section_name }}, Find version folders ending with `+` on localhost"
+  find:
+    paths:
+      - "{{ playbook_dir }}/tasks"
+      - "{{ playbook_dir }}/tasks_conditions"
+    file_type: directory
+    use_regex: yes
+    patterns:
+      - '^[0-9]+[.][0-9]+([.][0-9]+)?[+]$'
+  register: proxmox_version_directories
+  delegate_to: localhost
+  run_once: true
+  changed_when: false
+
+# Compare lists of integers so 8.4.10+ takes precedence over 8.4.9+.
+- name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Get applicable version ranges within the installed major release"
+  set_fact:
+    proxmox_version_ranges: >-
+      {{ proxmox_version_directories.files | map(attribute='path') | map('basename') | unique
+         | map('replace', '+', '') | map('split', '.') | map('map', 'int') | map('list')
+         | selectattr(0, 'eq', installed[0]) | select('le', installed) | sort(reverse=true) }}
+  vars:
+    installed: "{{ proxmox_version.split('.') | map('int') | list }}"
+
+- name: "{{ file_sno_type_prefix }} 007: {{ section_name }}, Set the lookup order for version specific files"
+  set_fact:
+    proxmox_version_folders: >-
+      {{ [proxmox_version]
+         + (current_minor | map('join', '.') | map('regex_replace', '$', '+') | list)
+         + [proxmox_version_major ~ '.' ~ proxmox_version_minor]
+         + (earlier_minors | map('join', '.') | map('regex_replace', '$', '+') | list)
+         + [proxmox_version_major | string, 'default'] }}
+  vars:
+    current_minor: "{{ proxmox_version_ranges | selectattr(1, 'eq', proxmox_version_minor | int) | list }}"
+    earlier_minors: "{{ proxmox_version_ranges | selectattr(1, 'lt', proxmox_version_minor | int) | list }}"
+
+- name: "{{ file_sno_type_prefix }} 008: {{ section_name }}, Set the search paths for `tasks` and `tasks_conditions`"
+  set_fact:
+    proxmox_tasks_paths: "{{ [playbook_dir ~ '/tasks'] | product(proxmox_version_folders) | map('join', '/') | list }}"
+    proxmox_tasks_conditions_paths: "{{ [playbook_dir ~ '/tasks_conditions'] | product(proxmox_version_folders) | map('join', '/') | list }}"

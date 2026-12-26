@@ -8,15 +8,12 @@
     missing_packages: []
     is_le_staging_exists: null
     is_le_staging_directory_exists: null
-    is_le_staging_removed: null
     should_le_staging_be_created: null
     is_le_production_exists: null
     is_le_production_directory_exists: null
-    is_le_production_removed: null
     should_le_production_be_created: null
     is_cloudflare_plugin_already_exists: null
     is_cloudflare_plugin_config_exists: null
-    is_cloudflare_plugin_removed: null
     should_cloudflare_plugin_be_created: null
     pveproxy_ssl_pem_exists: null
     is_certificate_present: null
@@ -26,10 +23,7 @@
     ssl_cert_not_after_iso: null
     is_cert_valid: null
     should_certificate_be_created: null
-    domain_name_resolution_response: null
-    is_domain_name_mapped_to_any_ip: null
-    is_domain_name_mapped_to_server_ip_addr: null
-    should_domain_name_A_record_be_created: null
+    ssl_ipv4_pattern: '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\Z'
   changed_when: false
 
 # cloudflare_email_address
@@ -44,10 +38,10 @@
   when: not cloudflare_email_address | regex_search("^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}$")
 
 # cloudflare_zone_id
-- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Check if `cloudflare_zone_id` is defined and not empty"
+- name: "{{ file_sno_type_prefix }} 003: {{ section_name }}, Validate Cloudflare zone identifier"
   fail:
-    msg: "The variable 'cloudflare_zone_id' is not defined or is empty."
-  when: cloudflare_zone_id is not defined or cloudflare_zone_id == '' or cloudflare_zone_id is none
+    msg: "A valid Cloudflare zone identifier is required."
+  when: cloudflare_zone_id is not defined or cloudflare_zone_id is not string or cloudflare_zone_id is not match('^[a-zA-Z0-9_-]{1,32}$')
 
 # cloudflare_account_id
 - name: "{{ file_sno_type_prefix }} 004: {{ section_name }}, Check if `cloudflare_account_id` is defined and not empty"
@@ -81,7 +75,7 @@
 - name: "{{ file_sno_type_prefix }} 009: {{ section_name }}, Check if `public_ip_of_server` matches the regex pattern"
   fail:
     msg: "The variable 'public_ip_of_server' value: '{{ public_ip_of_server }}' is not a valid value."
-  when: not public_ip_of_server | regex_search("^((\d{1,3}\.){3}\d{1,3})$")
+  when: public_ip_of_server is not string or public_ip_of_server is not match(ssl_ipv4_pattern)
 
 - name: "{{ file_sno_type_prefix }} 010: {{ section_name }}, Filter out already installed packages"
   set_fact:
@@ -98,16 +92,16 @@
 - name: "{{ file_sno_type_prefix }} 012: {{ section_name }}, Collect missing packages from stdout"
   set_fact:
     missing_packages: "{{ missing_packages + [item.0] }}"
-  loop: "{{ package_check_results.stdout_lines | map('split', ' ') | map('list') | list }}"
-  when: 
+  loop: "{{ package_check_results.stdout_lines | default([]) | map('split', ' ') | map('list') | list }}"
+  when:
     - required_packages is defined and required_packages | length > 0
     - "item[1] != 'install' or item[2] != 'ok' or item[3] != 'installed'"
 
 - name: "{{ file_sno_type_prefix }} 013: {{ section_name }}, Collect missing packages from stderr"
   set_fact:
     missing_packages: "{{ missing_packages + [item.split(' ')[-1]] }}"
-  loop: "{{ package_check_results.stderr_lines }}"
-  when: 
+  loop: "{{ package_check_results.stderr_lines | default([]) }}"
+  when:
     - required_packages is defined and required_packages | length > 0
     - "'no packages found matching' in item"
 
@@ -116,27 +110,107 @@
     already_installed_packages: "{{ (already_installed_packages + (required_packages | difference(missing_packages))) | unique }}"
   when: required_packages is defined and required_packages | length > 0
 
-- name: "{{ file_sno_type_prefix }} 015: {{ section_name }}, Install missing required packages"
-  apt:
-    name: "{{ missing_packages }}"
-    state: present
-  when: missing_packages is defined and missing_packages | length > 0
+# Read the origin stored in Cloudflare. Public DNS can return proxy addresses or cached data.
+- name: "{{ file_sno_type_prefix }} 015: {{ section_name }}, Prepare exact Cloudflare record lookups"
+  ansible.builtin.set_fact:
+    cloudflare_dns_name: "{{ subdomain_name_of_server | lower }}"
+    cloudflare_dns_url: "https://api.cloudflare.com/client/v4/zones/{{ cloudflare_zone_id }}/dns_records"
+    cloudflare_dns_query: "?name={{ subdomain_name_of_server | lower | urlencode }}&page=1&per_page=5&type="
 
-# For when the `missing_packages` are installed
-- name: "{{ file_sno_type_prefix }} 016: {{ section_name }}, Add new installed packages and remove duplicates"
-  set_fact:
-    already_installed_packages: "{{ (already_installed_packages + missing_packages) | unique }}"
-  when: missing_packages is defined and missing_packages | length > 0
+- name: "{{ file_sno_type_prefix }} 016: {{ section_name }}, Read the exact A record from Cloudflare"
+  ansible.builtin.uri:
+    url: "{{ cloudflare_dns_url }}{{ cloudflare_dns_query }}A"
+    headers:
+      Authorization: "Bearer {{ cloudflare_api_token }}"
+    follow_redirects: none
+    timeout: 30
+  register: cloudflare_a_lookup
+  check_mode: false
+  no_log: true
+  # Report HTTP and JSON errors together below, without logging request headers.
+  failed_when: false
+
+# With an exact filter, any second match (including another page) is ambiguous.
+- name: "{{ file_sno_type_prefix }} 017: {{ section_name }}, Require a complete, unambiguous A record lookup"
+  ansible.builtin.assert:
+    that:
+      - cloudflare_a_lookup.status | default(-1) == 200
+      - response.success | default(false) is sameas true
+      - response.result is sequence and response.result is not string and response.result is not mapping
+      - response.result_info.total_count | default(-1) == response.result | length
+      - response.result_info.total_pages | default(1) <= 1
+      - response.result | length <= 1
+    fail_msg: >-
+      Cloudflare lookup for {{ cloudflare_dns_name }} returned HTTP {{ cloudflare_a_lookup.status | default('unknown') }}
+      and {{ response.result_info.total_count | default('an unknown number of') }} A records.
+      A successful, complete response with zero or one record is required.
+    quiet: true
+  vars:
+    response: "{{ cloudflare_a_lookup.json | default({}) }}"
+
+- name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Validate the exact record identity before planning an update"
+  ansible.builtin.assert:
+    that:
+      - record.type | default('') == 'A'
+      - record.name | default('') | lower == cloudflare_dns_name
+      - record.zone_id | default(cloudflare_zone_id) == cloudflare_zone_id
+      - record.id is string and record.id is match('^[a-zA-Z0-9_-]{1,32}$')
+      - record.content is string and record.content is match(ssl_ipv4_pattern)
+    fail_msg: "Unexpected Cloudflare record for {{ cloudflare_dns_name }}. No DNS changes will be made."
+    quiet: true
+  vars:
+    record: "{{ cloudflare_a_lookup.json.result | first }}"
+  when: cloudflare_a_lookup.json.result | length == 1
+
+- name: "{{ file_sno_type_prefix }} 019: {{ section_name }}, Check for conflicting aliases and delegations before creation"
+  when: cloudflare_a_lookup.json.result | length == 0
+  block:
+    - name: Look up CNAME and NS records at the exact hostname
+      ansible.builtin.uri:
+        url: "{{ cloudflare_dns_url }}{{ cloudflare_dns_query }}{{ item }}"
+        headers:
+          Authorization: "Bearer {{ cloudflare_api_token }}"
+        follow_redirects: none
+        timeout: 30
+      loop: [CNAME, NS]
+      register: cloudflare_conflicts
+      check_mode: false
+      no_log: true
+      failed_when: false
+
+    - name: Require both conflict lookups to confirm absence
+      ansible.builtin.assert:
+        that:
+          - lookup_result.status | default(-1) == 200
+          - response.success | default(false) is sameas true
+          - response.result_info.total_count | default(-1) == 0
+          - response.result | default(none) == []
+        fail_msg: >-
+          Cannot rule out a conflicting {{ item }} record for {{ cloudflare_dns_name }}
+          (HTTP {{ lookup_result.status | default('unknown') }}). Refusing to create an A record.
+        quiet: true
+      vars:
+        lookup_result: "{{ cloudflare_conflicts.results[conflict_index] }}"
+        response: "{{ lookup_result.json | default({}) }}"
+      loop: [CNAME, NS]
+      loop_control:
+        index_var: conflict_index
+
+- name: "{{ file_sno_type_prefix }} 020: {{ section_name }}, Plan the DNS change"
+  ansible.builtin.set_fact:
+    cloudflare_dns_action: "{{ 'create' if not records else ('update' if records[0].content != public_ip_of_server else 'none') }}"
+  vars:
+    records: "{{ cloudflare_a_lookup.json.result }}"
 
 # Let's Encrypt Staging account
-- name: "{{ file_sno_type_prefix }} 017: {{ section_name }}, Check Let's Encrypt Staging account already exists"
+- name: "{{ file_sno_type_prefix }} 021: {{ section_name }}, Check Let's Encrypt Staging account already exists"
   shell: pvenode acme account list | grep -qe "^le-staging$"
   register: is_le_staging_exists
   ignore_errors: yes
   changed_when: false
   failed_when: false
 
-- name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Check Let's Encrypt Staging account points to right directory"
+- name: "{{ file_sno_type_prefix }} 022: {{ section_name }}, Check Let's Encrypt Staging account points to right directory"
   shell: pvenode acme account info le-staging | grep -Poe "^\│ directory \│ https://acme-staging-v02.api.letsencrypt.org/directory\s*\│$"
   register: is_le_staging_directory_exists
   ignore_errors: yes
@@ -144,32 +218,19 @@
   failed_when: false
   when: is_le_staging_exists.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 019: {{ section_name }}, Remove Let's Encrypt Staging account if points to wrong directory"
-  shell:  pvenode acme account deactivate le-staging
-  register: is_le_staging_removed
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-  when: is_le_staging_exists.rc == 0 and is_le_staging_directory_exists.rc != 0
-
-- name: "{{ file_sno_type_prefix }} 020: {{ section_name }}, Fail if Let's Encrypt Staging account deletion if points to wrong directory was not successful"
-  fail:
-    msg: "Failed to delete Let's Encrypt Staging account if points to wrong directory"
-  when: is_le_staging_exists.rc == 0 and is_le_staging_directory_exists.rc != 0 and is_le_staging_removed.rc !=0
-
-- name: "{{ file_sno_type_prefix }} 021: {{ section_name }}, Should Let's Encrypt Staging account be created"
+- name: "{{ file_sno_type_prefix }} 023: {{ section_name }}, Should Let's Encrypt Staging account be created"
   set_fact:
-    should_le_staging_be_created: "{{ is_le_staging_exists.rc != 0 or (is_le_staging_directory_exists.rc != 0 and is_le_staging_removed.rc == 0 ) }}"
+    should_le_staging_be_created: "{{ is_le_staging_exists.rc != 0 or is_le_staging_directory_exists.rc != 0 }}"
 
 # Let's Encrypt Production account
-- name: "{{ file_sno_type_prefix }} 022: {{ section_name }}, Check Let's Encrypt Production account already exists"
+- name: "{{ file_sno_type_prefix }} 024: {{ section_name }}, Check Let's Encrypt Production account already exists"
   shell: pvenode acme account list | grep -qe "^le-v2$"
   register: is_le_production_exists
   ignore_errors: yes
   changed_when: false
   failed_when: false
 
-- name: "{{ file_sno_type_prefix }} 023: {{ section_name }}, Check Let's Encrypt Production account points to right directory"
+- name: "{{ file_sno_type_prefix }} 025: {{ section_name }}, Check Let's Encrypt Production account points to right directory"
   shell: pvenode acme account info le-v2 | grep -Poe "^\│ directory \│ https://acme-v02.api.letsencrypt.org/directory\s*\│$"
   register: is_le_production_directory_exists
   ignore_errors: yes
@@ -177,22 +238,9 @@
   failed_when: false
   when: is_le_production_exists.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 024: {{ section_name }}, Remove Let's Encrypt Production account if points to wrong directory"
-  shell:  pvenode acme account deactivate le-v2
-  register: is_le_production_removed
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-  when: is_le_production_exists.rc == 0 and is_le_production_directory_exists.rc != 0
-
-- name: "{{ file_sno_type_prefix }} 025: {{ section_name }}, Fail if Let's Encrypt Production account deletion if points to wrong directory was not successful"
-  fail:
-    msg: "Failed to delete Let's Encrypt Production account if points to wrong directory"
-  when: is_le_production_exists.rc == 0 and is_le_production_directory_exists.rc != 0 and is_le_production_removed.rc !=0
-
 - name: "{{ file_sno_type_prefix }} 026: {{ section_name }}, Should Let's Encrypt Production account be created"
   set_fact:
-    should_le_production_be_created: "{{ is_le_production_exists.rc != 0 or (is_le_production_directory_exists.rc != 0 and is_le_production_removed.rc == 0 ) }}"
+    should_le_production_be_created: "{{ is_le_production_exists.rc != 0 or is_le_production_directory_exists.rc != 0 }}"
 
 # Cloudflare ACME DNS plugin
 - name: "{{ file_sno_type_prefix }} 027: {{ section_name }}, Select Cloudflare ACME DNS plugin check for Proxmox VE {{ proxmox_version }}"
@@ -205,35 +253,23 @@
 - name: "{{ file_sno_type_prefix }} 028: {{ section_name }}, Check Cloudflare ACME DNS plugin points to right values"
   shell: pvenode acme plugin config cloudflare | grep -qPzo '(?s).*api\s+│\s+cf.*data\s+│\s+CF_Account_ID={{ cloudflare_account_id }}[│\s]+CF_Token={{ cloudflare_api_token }}.*type\s+│\s+dns.*'
   register: is_cloudflare_plugin_config_exists
+  no_log: true
   ignore_errors: yes
   changed_when: false
   failed_when: false
   when: is_cloudflare_plugin_already_exists.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 029: {{ section_name }}, Remove Cloudflare ACME DNS plugin if points to wrong values"
-  shell: pvenode acme plugin remove cloudflare
-  register: is_cloudflare_plugin_removed
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-  when: is_cloudflare_plugin_already_exists.rc == 0 and is_cloudflare_plugin_config_exists.rc != 0
-
-- name: "{{ file_sno_type_prefix }} 030: {{ section_name }}, Fail if Cloudflare ACME DNS plugin removal if points to wrong values was not successful"
-  fail:
-    msg: "Failed to delete Cloudflare ACME DNS plugin if points to wrong values"
-  when: is_cloudflare_plugin_already_exists.rc == 0 and is_cloudflare_plugin_config_exists.rc != 0 and is_cloudflare_plugin_removed.rc !=0
-
-- name: "{{ file_sno_type_prefix }} 031: {{ section_name }}, Should Cloudflare ACME DNS plugin be created"
+- name: "{{ file_sno_type_prefix }} 029: {{ section_name }}, Should Cloudflare ACME DNS plugin be created"
   set_fact:
-    should_cloudflare_plugin_be_created: "{{ is_cloudflare_plugin_already_exists.rc != 0 or (is_cloudflare_plugin_config_exists.rc != 0 and is_cloudflare_plugin_removed.rc == 0 ) }}"
+    should_cloudflare_plugin_be_created: "{{ is_cloudflare_plugin_already_exists.rc != 0 or is_cloudflare_plugin_config_exists.rc != 0 }}"
 
 # SSL Certificates
-- name: "{{ file_sno_type_prefix }} 032: {{ section_name }}, Check if the `pveproxy-ssl.pem` file exists"
+- name: "{{ file_sno_type_prefix }} 030: {{ section_name }}, Check if the `pveproxy-ssl.pem` file exists"
   stat:
     path: /etc/pve/nodes/{{ current_hostname }}/pveproxy-ssl.pem
   register: pveproxy_ssl_pem_exists
 
-- name: "{{ file_sno_type_prefix }} 033: {{ section_name }}, Get whether a valid certificate is present or not"
+- name: "{{ file_sno_type_prefix }} 031: {{ section_name }}, Get whether a valid certificate is present or not"
   shell: "openssl x509 -in /etc/pve/nodes/{{ current_hostname }}/pveproxy-ssl.pem -text -noout | grep -Poz -e \"(?<=\\n)[ ]*Issuer: .*O = Let's Encrypt,.*\\n[ ]*Validity(.*\\n){3}[ ]*Subject: CN = {{ subdomain_name_of_server }}\\n\""
   register: is_certificate_present
   ignore_errors: yes
@@ -241,52 +277,33 @@
   failed_when: false
   when: pveproxy_ssl_pem_exists.stat.exists
 
-- name: "{{ file_sno_type_prefix }} 034: {{ section_name }}, Extract `Not Before` date from current certificate"
+- name: "{{ file_sno_type_prefix }} 032: {{ section_name }}, Extract `Not Before` date from current certificate"
   set_fact:
     ssl_cert_not_before: "{{ (is_certificate_present.stdout | regex_search('Not Before\\s*:\\s*(.*)\\n', '\\1'))[0] }}"
   when: pveproxy_ssl_pem_exists.stat.exists and is_certificate_present.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 035: {{ section_name }}, Extract `Not After` date from current certificate"
+- name: "{{ file_sno_type_prefix }} 033: {{ section_name }}, Extract `Not After` date from current certificate"
   set_fact:
     ssl_cert_not_after: "{{ (is_certificate_present.stdout | regex_search('Not After\\s*:\\s*(.*)\\n', '\\1'))[0] }}"
   when: pveproxy_ssl_pem_exists.stat.exists and is_certificate_present.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 036: {{ section_name }}, Convert `Not Before` and `Not After` to ISO format"
+- name: "{{ file_sno_type_prefix }} 034: {{ section_name }}, Convert `Not Before` and `Not After` to ISO format"
   set_fact:
     ssl_cert_not_before_iso: "{{ (ssl_cert_not_before | to_datetime('%b %d %H:%M:%S %Y %Z')).isoformat() }}"
     ssl_cert_not_after_iso: "{{ (ssl_cert_not_after | to_datetime('%b %d %H:%M:%S %Y %Z')).isoformat() }}"
   when: pveproxy_ssl_pem_exists.stat.exists and is_certificate_present.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 037: {{ section_name }}, Check if current date is within the certificate validity period"
+- name: "{{ file_sno_type_prefix }} 035: {{ section_name }}, Check if current date is within the certificate validity period"
   set_fact:
     is_cert_valid: "{{ (ansible_date_time.iso8601 >= ssl_cert_not_before_iso) and (ansible_date_time.iso8601 <= ssl_cert_not_after_iso) }}"
   when: pveproxy_ssl_pem_exists.stat.exists and is_certificate_present.rc == 0
 
-- name: "{{ file_sno_type_prefix }} 038: {{ section_name }}, Should SSL certificate be created"
+- name: "{{ file_sno_type_prefix }} 036: {{ section_name }}, Should SSL certificate be created"
   set_fact:
     should_certificate_be_created: "{{ (not pveproxy_ssl_pem_exists.stat.exists) or (is_certificate_present.rc != 0) or (not is_cert_valid) }}"
 
-# Check if `subdomain_name_of_server` points to `public_ip_of_server`, otherwise create A record in DNS records of the domain
-- name: "{{ file_sno_type_prefix }} 039: {{ section_name }}, Check if domain name exists in A records"
-  shell: host {{ subdomain_name_of_server }} 1.1.1.1
-  register: domain_name_resolution_response
-  ignore_errors: yes
-  changed_when: false
-  failed_when: false
-
-- name: "{{ file_sno_type_prefix }} 040: {{ section_name }}, Check if domain name is mapped to public IP address"
+- name: "{{ file_sno_type_prefix }} 037: {{ section_name }}, Set `is_condition_ssl_certificates` based on conditions"
   set_fact:
-    is_domain_name_mapped_to_server_ip_addr: "{{ ((domain_name_resolution_response.stdout | regex_search('has address (\\d+\\.\\d+\\.\\d+\\.\\d+)', '\\1')) | first) == public_ip_of_server }}"
-  changed_when: false
-  failed_when: false
-  when: domain_name_resolution_response.rc == 0
-
-- name: "{{ file_sno_type_prefix }} 041: {{ section_name }}, Should SSL certificate be created"
-  set_fact:
-    should_domain_name_A_record_be_created: "{{ ( domain_name_resolution_response.rc != 0 ) or ( not is_domain_name_mapped_to_server_ip_addr ) }}"
-
-- name: "{{ file_sno_type_prefix }} 042: {{ section_name }}, Set `is_condition_ssl_certificates` based on conditions"
-  set_fact:
-    is_condition_ssl_certificates: true
-  when: should_le_staging_be_created or should_le_production_be_created or should_cloudflare_plugin_be_created or
-        should_certificate_be_created or should_domain_name_A_record_be_created
+    is_condition_ssl_certificates: >-
+      {{ missing_packages | length > 0 or should_le_staging_be_created or should_le_production_be_created or
+         should_cloudflare_plugin_be_created or should_certificate_be_created or cloudflare_dns_action != 'none' }}

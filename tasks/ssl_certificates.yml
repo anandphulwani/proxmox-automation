@@ -13,20 +13,40 @@
     acme_account_le_v2_set: null
     is_account_v2_and_domain_exists: null
     create_v2_certificate_result: null
-    domain_name_dns_records_result: null
-    domain_name_record_id: null
-    delete_dns_record_result: null
-    add_domain_name_dns_record_result: null
   changed_when: false
 
-# Let's Encrypt Staging account
-- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Create Let's Encrypt Staging account"
-  shell: |
-    expect -c 'set timeout 90; spawn pvenode acme account register le-staging temporary@temporary.com \
-      --directory https://acme-staging-v02.api.letsencrypt.org/directory; \
-      expect -timeout 120 {Do you agree to the above terms? \[y|N\]:}; send "y\r"; expect eof'
-  register: create_le_staging_result
-  when: should_le_staging_be_created
+- name: "{{ file_sno_type_prefix }} 001: {{ section_name }}, Prepare ACME accounts and the Cloudflare plugin"
+  block:
+    - name: Install missing SSL prerequisites
+      ansible.builtin.apt:
+        name: "{{ missing_packages }}"
+        state: present
+      when: missing_packages | length > 0
+
+    - name: Record installed SSL prerequisites
+      ansible.builtin.set_fact:
+        already_installed_packages: "{{ (already_installed_packages + missing_packages) | unique }}"
+      when: missing_packages | length > 0
+
+    - name: Deactivate the staging account if its directory is incorrect
+      ansible.builtin.command: pvenode acme account deactivate le-staging
+      when: should_le_staging_be_created and is_le_staging_exists.rc == 0
+
+    - name: Deactivate the production account if its directory is incorrect
+      ansible.builtin.command: pvenode acme account deactivate le-v2
+      when: should_le_production_be_created and is_le_production_exists.rc == 0
+
+    - name: Remove the Cloudflare plugin if its configuration is incorrect
+      ansible.builtin.command: pvenode acme plugin remove cloudflare
+      when: should_cloudflare_plugin_be_created and is_cloudflare_plugin_already_exists.rc == 0
+
+    - name: "Create Let's Encrypt Staging account"
+      shell: |
+        expect -c 'set timeout 90; spawn pvenode acme account register le-staging temporary@temporary.com \
+          --directory https://acme-staging-v02.api.letsencrypt.org/directory; \
+          expect -timeout 120 {Do you agree to the above terms? \[y|N\]:}; send "y\r"; expect eof'
+      register: create_le_staging_result
+      when: should_le_staging_be_created
 
 - name: "{{ file_sno_type_prefix }} 002: {{ section_name }}, Fail if Staging account creation was not successful"
   fail:
@@ -54,6 +74,7 @@
     pvenode acme plugin add dns cloudflare --api cf --data "$tmp" && \
     rm "$tmp"
   register: add_cloudflare_plugin_result
+  no_log: true
   when: should_cloudflare_plugin_be_created
 
 - name: "{{ file_sno_type_prefix }} 006: {{ section_name }}, Select Cloudflare ACME DNS plugin check for Proxmox VE {{ proxmox_version }}"
@@ -136,56 +157,107 @@
     msg: "Failed to create `Production` SSL certification"
   when: should_certificate_be_created and 'Task OK' not in create_v2_certificate_result.stdout
 
-# Check if `subdomain_name_of_server` points to `public_ip_of_server`, otherwise create A record in DNS records of the domain
-- name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Retrieve DNS records for the zone"
-  uri:
-    url: "https://api.cloudflare.com/client/v4/zones/{{ cloudflare_zone_id }}/dns_records"
-    method: GET
-    headers:
-      Authorization: "Bearer {{ cloudflare_api_token }}"
-      Content-Type: "application/json"
-    return_content: yes
-  register: domain_name_dns_records_result
-  failed_when: not domain_name_dns_records_result.json.success
-  when: should_domain_name_A_record_be_created and ( is_domain_name_mapped_to_any_ip and not is_domain_name_mapped_to_server_ip_addr )
+# A certificate order can take minutes. Refuse a stale plan before touching DNS.
+- name: "{{ file_sno_type_prefix }} 018: {{ section_name }}, Apply the planned Cloudflare A record change"
+  when: cloudflare_dns_action in ['create', 'update'] and not ansible_check_mode
+  vars:
+    planned_records: "{{ cloudflare_a_lookup.json.result }}"
+    lookup_url: "{{ cloudflare_dns_url }}{{ cloudflare_dns_query }}A"
+  module_defaults:
+    ansible.builtin.uri:
+      headers:
+        Authorization: "Bearer {{ cloudflare_api_token }}"
+      follow_redirects: none
+      timeout: 30
+  block:
+    - name: Refresh the exact A record immediately before writing
+      ansible.builtin.uri:
+        url: "{{ lookup_url }}"
+      register: cloudflare_before_write
+      no_log: true
 
-- name: "{{ file_sno_type_prefix }} 019: {{ section_name }}, Set the `domain_name_record_id` for the specific DNS record"
-  set_fact:
-    domain_name_record_id: "{{ (domain_name_dns_records_result.json.result | selectattr('name', 'equalto', subdomain_name_of_server) | list).0.id }}"
-  failed_when: domain_name_record_id is not defined
-  when: should_domain_name_A_record_be_created and ( is_domain_name_mapped_to_any_ip and not is_domain_name_mapped_to_server_ip_addr)
+    - name: Stop if the Cloudflare A record changed since discovery
+      ansible.builtin.assert:
+        that:
+          - response.success | default(false) is sameas true
+          - response.result_info.total_count | default(-1) == planned_records | length
+          - response.result_info.total_pages | default(1) <= 1
+          - response.result == planned_records
+        fail_msg: "The A records for {{ cloudflare_dns_name }} changed or could not be confirmed. Rerun discovery."
+        quiet: true
+      vars:
+        response: "{{ cloudflare_before_write.json | default({}) }}"
 
-- name: "{{ file_sno_type_prefix }} 020: {{ section_name }}, Delete DNS A record for the subdomain"
-  uri:
-    url: "https://api.cloudflare.com/client/v4/zones/{{ cloudflare_zone_id }}/dns_records/{{ domain_name_record_id }}"
-    method: DELETE
-    headers:
-      Authorization: "Bearer {{ cloudflare_api_token }}"
-      Content-Type: "application/json"
-    return_content: yes
-  register: delete_dns_record_result
-  failed_when: not delete_dns_record_result.json.success
-  changed_when: delete_dns_record_result.json.success
-  when: should_domain_name_A_record_be_created and ( is_domain_name_mapped_to_any_ip and not is_domain_name_mapped_to_server_ip_addr )
+    - name: Create the missing A record with the existing defaults
+      ansible.builtin.uri:
+        url: "{{ cloudflare_dns_url }}"
+        method: POST
+        status_code: [200, 201]
+        body_format: json
+        body:
+          type: A
+          name: "{{ cloudflare_dns_name }}"
+          content: "{{ public_ip_of_server }}"
+          ttl: 120
+          proxied: false
+      register: cloudflare_created
+      changed_when: cloudflare_created.json.success | default(false) is sameas true
+      no_log: true
+      when: cloudflare_dns_action == 'create'
 
-- name: "{{ file_sno_type_prefix }} 021: {{ section_name }}, Add DNS A record for the subdomain"
-  uri:
-    url: "https://api.cloudflare.com/client/v4/zones/{{ cloudflare_zone_id }}/dns_records"
-    method: POST
-    headers:
-      Authorization: "Bearer {{ cloudflare_api_token }}"
-      Content-Type: "application/json"
-    body: >
-      {
-        "type": "A",
-        "name": "{{ subdomain_name_of_server }}",
-        "content": "{{ public_ip_of_server }}",
-        "ttl": 120,
-        "proxied": false
-      }
-    body_format: json
-    return_content: yes
-  register: add_domain_name_dns_record_result
-  failed_when: not add_domain_name_dns_record_result.json.success
-  changed_when: add_domain_name_dns_record_result.json.success
-  when: should_domain_name_A_record_be_created and (( not is_domain_name_mapped_to_any_ip ) or not is_domain_name_mapped_to_server_ip_addr )
+    # PATCH only the address. Cloudflare retains the ID, TTL, proxy settings, tags and comment.
+    - name: Update the address on the single verified A record
+      ansible.builtin.uri:
+        url: "{{ cloudflare_dns_url }}/{{ planned_records[0].id }}"
+        method: PATCH
+        body_format: json
+        body:
+          content: "{{ public_ip_of_server }}"
+      register: cloudflare_updated
+      changed_when: cloudflare_updated.json.success | default(false) is sameas true
+      no_log: true
+      when: cloudflare_dns_action == 'update'
+
+    - name: Confirm Cloudflare acknowledged the intended A record
+      ansible.builtin.assert:
+        that:
+          - response.success | default(false) is sameas true
+          - response.result.id is string and response.result.id | length > 0
+          - cloudflare_dns_action == 'create' or response.result.id == planned_records[0].id
+          - response.result.type == 'A'
+          - response.result.zone_id | default(cloudflare_zone_id) == cloudflare_zone_id
+          - response.result.name | lower == cloudflare_dns_name
+          - response.result.content == public_ip_of_server
+        fail_msg: "Cloudflare did not confirm the requested A record for {{ cloudflare_dns_name }}. Check the zone before retrying."
+        quiet: true
+      vars:
+        response: "{{ (cloudflare_created if cloudflare_dns_action == 'create' else cloudflare_updated).json | default({}) }}"
+
+    - name: Verify the saved A record by name, type, ID and address
+      ansible.builtin.uri:
+        url: "{{ lookup_url }}"
+      register: cloudflare_verified
+      until: >-
+        cloudflare_verified.status == 200 and
+        cloudflare_verified.json.success | default(false) is sameas true and
+        cloudflare_verified.json.result_info.total_count | default(-1) == 1 and
+        cloudflare_verified.json.result_info.total_pages | default(1) == 1 and
+        cloudflare_verified.json.result | default([]) | length == 1 and
+        cloudflare_verified.json.result[0].zone_id | default(cloudflare_zone_id) == cloudflare_zone_id and
+        cloudflare_verified.json.result[0].id == written_id and
+        cloudflare_verified.json.result[0].type == 'A' and
+        cloudflare_verified.json.result[0].name | lower == cloudflare_dns_name and
+        cloudflare_verified.json.result[0].content == public_ip_of_server
+      vars:
+        written_id: "{{ (cloudflare_created if cloudflare_dns_action == 'create' else cloudflare_updated).json.result.id }}"
+      retries: 2
+      delay: 2
+      no_log: true
+
+  rescue:
+    - name: Report the failed Cloudflare operation without exposing credentials
+      ansible.builtin.fail:
+        msg: >-
+          Cloudflare DNS {{ cloudflare_dns_action }} for {{ cloudflare_dns_name }} stopped at
+          "{{ ansible_failed_task.name }}"{{ ' (HTTP ' ~ ansible_failed_result.status ~ ')' if ansible_failed_result.status is defined else '' }}.
+          Check the current A record before retrying.
